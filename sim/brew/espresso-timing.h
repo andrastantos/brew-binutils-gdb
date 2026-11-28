@@ -49,7 +49,27 @@ typedef struct
   uint64_t mem_beats;       /* 16-bit data transfers */
   uint64_t refresh;         /* DRAM refresh cycles */
   uint64_t resyncs;         /* times the model's instruction stream lost the functional one */
+  /* Bica's instruction cache (all 0 for Espresso).  */
+  uint64_t ic_reads;        /* cycles the cache delivered instruction words */
+  uint64_t ic_misses;       /* lookups that started a line fill */
+  uint64_t ic_prefetches;   /* line fills started by next-line prefetch */
+  uint64_t ic_fill_waits;   /* lookups that waited for a line already being filled */
 } espresso_timing_stats;
+
+/* Bica: Espresso with its instruction buffer replaced by an instruction
+   cache (a design study; there is no RTL yet).  */
+typedef struct
+{
+  int lines;            /* cache lines in all (8) */
+  int line_bytes;       /* bytes per line, a power of two, 4..64 (16); a line is filled by one burst */
+  int ways;             /* associativity, LRU replacement (1: direct-mapped) */
+  int width;            /* 16-bit words a lookup delivers per cycle, within one line (2) */
+  int latency;          /* cycles from lookup to the instruction queue, 1..4 (1: synchronous SRAM) */
+  int assemble;         /* queue words the instruction assembler takes per cycle, 1..3 (1, as Espresso) */
+  bool prefetch;        /* fill the next line while the cache is idle (false) */
+  bool redirect;        /* look a taken branch's target up in the cycle do_branch reaches fetch,
+                           instead of the cycle after (true) */
+} espresso_timing_icache;
 
 /* Creates a model.  READ_INSN_WORD reads a 16-bit instruction word at a
    (virtual) address without side effects, returning 0 for unmapped memory.
@@ -58,6 +78,10 @@ typedef struct
    otherwise all memory is zero-wait-state DRAM.  */
 extern struct espresso_timing *espresso_timing_new (uint16_t (*read_insn_word) (void *ctx, uint32_t addr),
                                                      void *ctx, bool espresso_memory_map);
+/* The same for Bica, with the instruction cache ICACHE (copied).  */
+extern struct espresso_timing *espresso_timing_new_bica (uint16_t (*read_insn_word) (void *ctx, uint32_t addr),
+                                                          void *ctx, bool espresso_memory_map,
+                                                          const espresso_timing_icache *icache);
 extern void espresso_timing_free (struct espresso_timing *t);
 
 /* Feeds the next executed instruction and runs the model until it enters

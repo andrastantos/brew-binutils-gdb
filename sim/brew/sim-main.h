@@ -44,7 +44,7 @@ typedef struct {
 
 struct brew_model_functions;
 struct brew_insn_profile;
-struct espresso_timing;
+#include "espresso-timing.h"
 
 /* Brew-specific CPU state. The common sim_cpu holds a pointer to this (CPU_ARCH_DATA);
    it is allocated by sim_cpu_alloc_all_extra in sim_open.  */
@@ -66,6 +66,10 @@ struct brew_sim_cpu {
   // created on the first instruction, on each.
   bool timing_espresso;
   struct espresso_timing *espresso_timing;
+  // --timing=bica (timing_espresso is set too): Espresso with an
+  // instruction cache instead of its instruction buffer (--bica-icache=).
+  bool timing_bica;
+  espresso_timing_icache bica_icache;
 };
 
 #define BREW_SIM_CPU(cpu) ((struct brew_sim_cpu *) CPU_ARCH_DATA (cpu))

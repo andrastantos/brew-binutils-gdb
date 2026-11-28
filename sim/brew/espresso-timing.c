@@ -208,6 +208,9 @@ enum asm_state { AS_HAVE_0, AS_NEED_1, AS_NEED_2, AS_HAVE_ALL };
 #define REFRESH_DIVIDER 128 /* reset value of the DRAM refresh divider */
 #define MAX_OUTSTANDING 4
 #define MAX_RECORDS 8
+#define IC_MAX_LINES 1024   /* Bica: limits of the instruction cache's parameters */
+#define IC_MAX_LAT 4
+#define IC_MAX_WIDTH 8
 
 struct espresso_timing
 {
@@ -245,6 +248,29 @@ struct espresso_timing
   bool ib_oopb_d;
   uint32_t ib_out_addr[MAX_OUTSTANDING];   /* addresses of outstanding requests, oldest first */
   int ib_out_count;
+
+  /* Bica: the instruction cache that replaces the InstBuffer (ic.on is
+     false for Espresso).  It feeds the InstQueue: a lookup reads up to
+     cfg.width words of one line at the fetch pointer, which reach the queue
+     cfg.latency cycles later.  A miss fills the whole line with one burst
+     on the fetch port; words are usable as they arrive.  */
+  struct
+  {
+    bool on;
+    espresso_timing_icache cfg;
+    int line_words, sets;
+    uint32_t tag[IC_MAX_LINES];     /* line number held, per slot (set * ways + way) */
+    bool allocated[IC_MAX_LINES];
+    uint32_t valid[IC_MAX_LINES];   /* words of the line present, one bit each */
+    uint64_t used[IC_MAX_LINES];    /* last use, for LRU */
+    uint32_t addr;                  /* fetch pointer, in words */
+    bool fill;                      /* a line fill is in progress */
+    int fill_slot;
+    uint32_t fill_req_addr;         /* next word to request, in words */
+    int fill_req_left, fill_rsp;    /* words still to request; words received */
+    int pipe_n[IC_MAX_LAT];         /* words read, per stage between lookup and queue */
+    uint32_t pipe_a[IC_MAX_LAT][IC_MAX_WIDTH];
+  } ic;
 
   /* InstQueue (a Fifo plus its own free counter).  */
   uint32_t q_addr[QUEUE_LEN];
@@ -304,10 +330,18 @@ reset (struct espresso_timing *t, uint32_t pc)
   uint16_t (*read_word) (void *, uint32_t) = t->read_word;
   void *ctx = t->ctx;
   bool memory_map = t->memory_map;
+  bool ic_on = t->ic.on;
+  espresso_timing_icache ic_cfg = t->ic.cfg;
+  int line_words = t->ic.line_words, sets = t->ic.sets;
   memset (t, 0, sizeof (*t));
   t->read_word = read_word;
   t->ctx = ctx;
   t->memory_map = memory_map;
+  t->ic.on = ic_on;
+  t->ic.cfg = ic_cfg;
+  t->ic.line_words = line_words;
+  t->ic.sets = sets;
+  t->ic.addr = pc >> 1;
   t->ib_addr = pc >> 1;
   t->ib_req_len = FETCH_THRESHOLD;
   t->q_free = QUEUE_LEN;
@@ -331,6 +365,66 @@ espresso_timing_new (uint16_t (*read_insn_word) (void *ctx, uint32_t addr), void
   t->memory_map = espresso_memory_map;
   reset (t, 0);
   return t;
+}
+
+struct espresso_timing *
+espresso_timing_new_bica (uint16_t (*read_insn_word) (void *ctx, uint32_t addr), void *ctx,
+                          bool espresso_memory_map, const espresso_timing_icache *icache)
+{
+  espresso_timing_icache c = *icache;
+  struct espresso_timing *t;
+
+  if (c.line_bytes < 4 || c.line_bytes > 64 || (c.line_bytes & (c.line_bytes - 1)) != 0
+      || c.ways < 1 || c.lines < c.ways || c.lines % c.ways != 0 || c.lines > IC_MAX_LINES
+      || c.width < 1 || c.width > IC_MAX_WIDTH || c.width > c.line_bytes / 2
+      || c.latency < 1 || c.latency > IC_MAX_LAT || c.assemble < 1 || c.assemble > 3)
+    return NULL;
+  t = espresso_timing_new (read_insn_word, ctx, espresso_memory_map);
+  if (t == NULL)
+    return NULL;
+  t->ic.on = true;
+  t->ic.cfg = c;
+  t->ic.line_words = c.line_bytes / 2;
+  t->ic.sets = c.lines / c.ways;
+  reset (t, 0);
+  return t;
+}
+
+/* Bica: the cache slot holding line LN, or -1.  */
+static int
+ic_find (struct espresso_timing *t, uint32_t ln)
+{
+  int base = (int) (ln % t->ic.sets) * t->ic.cfg.ways;
+  for (int w = 0; w < t->ic.cfg.ways; ++w)
+    if (t->ic.allocated[base + w] && t->ic.tag[base + w] == ln)
+      return base + w;
+  return -1;
+}
+
+/* Bica: start filling line LN (a free or the least recently used way).  */
+static void
+ic_start_fill (struct espresso_timing *t, uint32_t ln)
+{
+  int base = (int) (ln % t->ic.sets) * t->ic.cfg.ways, slot = base;
+  for (int w = 0; w < t->ic.cfg.ways; ++w)
+    {
+      if (!t->ic.allocated[base + w])
+        {
+          slot = base + w;
+          break;
+        }
+      if (t->ic.used[base + w] < t->ic.used[slot])
+        slot = base + w;
+    }
+  t->ic.allocated[slot] = true;
+  t->ic.tag[slot] = ln;
+  t->ic.valid[slot] = 0;
+  t->ic.used[slot] = t->cycle;
+  t->ic.fill = true;
+  t->ic.fill_slot = slot;
+  t->ic.fill_req_addr = ln * t->ic.line_words;
+  t->ic.fill_req_left = t->ic.line_words;
+  t->ic.fill_rsp = 0;
 }
 
 void
@@ -388,8 +482,9 @@ cycle (struct espresso_timing *t)
   /* InstBuffer request.  */
   uint32_t target_w = t->target_r >> 1;
   bool oopb = do_branch_r && ((t->ib_addr & 0x7fffffff) >> PAGE_BITS) != ((target_w & 0x7fffffff) >> PAGE_BITS);
-  bool fetch_req_valid = t->ib_request && !t->ib_page_limit && !oopb;
-  uint32_t fetch_req_addr = t->ib_addr;
+  bool fetch_req_valid = t->ic.on ? t->ic.fill && t->ic.fill_req_left > 0
+                                    : t->ib_request && !t->ib_page_limit && !oopb;
+  uint32_t fetch_req_addr = t->ic.on ? t->ic.fill_req_addr : t->ib_addr;
 
   /* Execute stage 1 output (registered) towards the memory unit.  */
   bool stage_1_valid = t->s1_buf;
@@ -575,11 +670,75 @@ cycle (struct espresso_timing *t)
   bool q_push_valid = ib_adv_rsp && t->ib_drop == 0 && !do_branch_r;
   bool q_push = q_push_valid && !q_full;
 
+  /* ---- Bica: instruction cache ---- */
+  int ic_push = 0;             /* words entering the queue this cycle */
+  int ic_read = 0;             /* words the lookup reads this cycle */
+  int ic_read_slot = -1;
+  uint32_t ic_read_addr = 0;   /* where the lookup reads, in words */
+  int64_t ic_fill_line = -1;   /* line whose fill starts this cycle */
+  bool ic_prefetch = false;
+  int as_extra = 0;
+  /* Bica with a wider assembler (cfg.assemble words a cycle): the further
+     words of the same instruction taken with the first.  */
+  if (t->ic.on && t->ic.cfg.assemble > 1 && q_pop && !do_branch_r && !(as_terminal && !q_valid))
+    {
+      int need = (t->as_state == AS_HAVE_0 || t->as_state == AS_HAVE_ALL)
+                 ? inst_words (t->read_word (t->ctx, q_word_addr << 1)) - 1 : t->as_need - 1;
+      as_extra = need;
+      if (as_extra > t->q_count - 1)
+        as_extra = t->q_count - 1;
+      if (as_extra > t->ic.cfg.assemble - 1)
+        as_extra = t->ic.cfg.assemble - 1;
+    }
+  if (t->ic.on)
+    {
+      int lat = t->ic.cfg.latency, inflight = 0, space;
+      /* A fill starts only when a burst could: not in the cycle a load or
+         store passes decode, nor while one is on its way to the bus.  */
+      bool may_fill = !t->ic.fill && !break_burst && t->mem_pending == 0;
+      q_push = false;
+      ic_push = do_branch_r ? 0 : t->ic.pipe_n[lat - 1];
+      for (int k = 0; k < lat; ++k)
+        inflight += t->ic.pipe_n[k];
+      space = QUEUE_LEN - t->q_count - inflight;
+      /* After a taken branch the queue and the lookup pipeline are flushed:
+         with cfg.redirect the target is looked up at once.  */
+      if (do_branch_r && t->ic.cfg.redirect)
+        space = QUEUE_LEN;
+      if ((!do_branch_r || t->ic.cfg.redirect) && space > 0)
+        {
+          uint32_t a = do_branch_r ? target_w : t->ic.addr, ln = a / t->ic.line_words;
+          int off = a % t->ic.line_words;
+          int slot = ic_find (t, ln);
+          if (slot >= 0)
+            {
+              while (ic_read < t->ic.cfg.width && off + ic_read < t->ic.line_words && ic_read < space
+                     && ((t->ic.valid[slot] >> (off + ic_read)) & 1))
+                ++ic_read;
+              if (ic_read > 0)
+                {
+                  ic_read_slot = slot;
+                  ic_read_addr = a;
+                  ++t->stats.ic_reads;
+                }
+              else
+                ++t->stats.ic_fill_waits;
+              if (t->ic.cfg.prefetch && may_fill && ic_find (t, ln + 1) < 0)
+                {
+                  ic_fill_line = ln + 1;
+                  ic_prefetch = true;
+                }
+            }
+          else if (may_fill)
+            ic_fill_line = ln;
+        }
+    }
+
   /* ---- Statistics for this cycle ---- */
   ++t->stats.cycles;
   if (fetch_req_advance)
     ++t->stats.fetch_beats;
-  if (ib_adv_rsp && !q_push)
+  if (ib_adv_rsp && !q_push && !t->ic.on)
     ++t->stats.fetch_dropped;
   if (mu_bus_req_advance)
     ++t->stats.mem_beats;
@@ -756,6 +915,7 @@ cycle (struct espresso_timing *t)
             }
           else
             --t->as_need;
+          t->as_need -= as_extra;
           t->as_state = t->as_need == 0 ? AS_HAVE_ALL : (t->as_need == 1 ? AS_NEED_1 : AS_NEED_2);
         }
     }
@@ -769,20 +929,69 @@ cycle (struct espresso_timing *t)
     }
   else
     {
-      if (q_pop)
+      int n_pop = q_pop ? 1 + as_extra : 0;
+      if (n_pop)
         {
-          t->q_head = (t->q_head + 1) % QUEUE_LEN;
-          --t->q_count;
+          t->q_head = (t->q_head + n_pop) % QUEUE_LEN;
+          t->q_count -= n_pop;
         }
       if (q_push)
         {
           t->q_addr[(t->q_head + t->q_count) % QUEUE_LEN] = t->ib_out_count > 0 ? t->ib_out_addr[0] : 0;
           ++t->q_count;
         }
-      t->q_free = t->q_free + (q_pop ? 1 : 0) - (q_push ? 1 : 0);
+      for (int k = 0; k < ic_push; ++k)
+        t->q_addr[(t->q_head + t->q_count++) % QUEUE_LEN] = t->ic.pipe_a[t->ic.cfg.latency - 1][k];
+      t->q_free = t->q_free + n_pop - (q_push ? 1 : 0) - ic_push;
+    }
+
+  /* Bica: instruction cache.  */
+  if (t->ic.on)
+    {
+      int lat = t->ic.cfg.latency;
+      if (t->ic.fill && ib_adv_rsp)
+        {
+          t->ic.valid[t->ic.fill_slot] |= 1u << t->ic.fill_rsp;
+          if (++t->ic.fill_rsp == t->ic.line_words)
+            t->ic.fill = false;
+        }
+      if (t->ic.fill && fetch_req_advance)
+        {
+          ++t->ic.fill_req_addr;
+          --t->ic.fill_req_left;
+        }
+      for (int k = lat - 1; k > 0; --k)
+        {
+          t->ic.pipe_n[k] = t->ic.pipe_n[k - 1];
+          memcpy (t->ic.pipe_a[k], t->ic.pipe_a[k - 1], sizeof (t->ic.pipe_a[k]));
+        }
+      t->ic.pipe_n[0] = 0;
+      if (do_branch_r)
+        {
+          for (int k = 0; k < lat; ++k)
+            t->ic.pipe_n[k] = 0;
+          t->ic.addr = target_w;
+        }
+      if (ic_read > 0)
+        {
+          for (int k = 0; k < ic_read; ++k)
+            t->ic.pipe_a[0][k] = ic_read_addr + k;
+          t->ic.pipe_n[0] = ic_read;
+          t->ic.used[ic_read_slot] = t->cycle;
+          t->ic.addr = ic_read_addr + ic_read;
+        }
+      if (ic_fill_line >= 0)
+        {
+          ic_start_fill (t, (uint32_t) ic_fill_line);
+          if (ic_prefetch)
+            ++t->stats.ic_prefetches;
+          else
+            ++t->stats.ic_misses;
+        }
     }
 
   /* InstBuffer.  */
+  if (!t->ic.on)
   {
     int req_len = t->ib_req_len;
     int req_len_next;

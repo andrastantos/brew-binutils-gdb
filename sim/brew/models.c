@@ -133,6 +133,7 @@ enum {
   OPTION_CONSOLE_BASE,
   OPTION_SIMCTL_BASE,
   OPTION_TIMING,
+  OPTION_BICA_ICACHE,
   OPTION_NO_MULTIPLY,
   OPTION_NO_SHIFT,
 };
@@ -1653,16 +1654,55 @@ static SIM_RC brew_option_handler(SIM_DESC sd, sim_cpu *scpu, int opt, char *arg
       return SIM_RC_OK;
 
     case OPTION_TIMING:
-      if (strcmp(arg, "espresso") == 0)
-        BREW_SIM_CPU (STATE_CPU(sd, 0))->timing_espresso = true;
+      if (strcmp(arg, "espresso") == 0 || strcmp(arg, "bica") == 0)
+        {
+          BREW_SIM_CPU (STATE_CPU(sd, 0))->timing_espresso = true;
+          BREW_SIM_CPU (STATE_CPU(sd, 0))->timing_bica = strcmp(arg, "bica") == 0;
+        }
       else if (strcmp(arg, "none") == 0)
         BREW_SIM_CPU (STATE_CPU(sd, 0))->timing_espresso = false;
       else
         {
-          sim_io_eprintf(sd, "invalid --timing: `%s' (expected espresso or none)\n", arg);
+          sim_io_eprintf(sd, "invalid --timing: `%s' (expected espresso, bica or none)\n", arg);
           return SIM_RC_FAIL;
         }
       return SIM_RC_OK;
+
+    case OPTION_BICA_ICACHE:
+      {
+        // A comma-separated list of NAME=VALUE: lines, line (bytes), ways,
+        // width (16-bit words a cycle), latency, assemble, prefetch.
+        espresso_timing_icache *c = &BREW_SIM_CPU (STATE_CPU(sd, 0))->bica_icache;
+        char *copy = strdup(arg), *save = NULL;
+        for (char *item = strtok_r(copy, ",", &save); item != NULL; item = strtok_r(NULL, ",", &save))
+          {
+            char *eq = strchr(item, '='), *end;
+            long v;
+            if (eq == NULL)
+              goto bad_icache;
+            *eq = '\0';
+            v = strtol(eq + 1, &end, 0);
+            if (*end != '\0' || end == eq + 1)
+              goto bad_icache;
+            if (strcmp(item, "lines") == 0) c->lines = v;
+            else if (strcmp(item, "line") == 0) c->line_bytes = v;
+            else if (strcmp(item, "ways") == 0) c->ways = v;
+            else if (strcmp(item, "width") == 0) c->width = v;
+            else if (strcmp(item, "latency") == 0) c->latency = v;
+            else if (strcmp(item, "assemble") == 0) c->assemble = v;
+            else if (strcmp(item, "prefetch") == 0) c->prefetch = v != 0;
+            else if (strcmp(item, "redirect") == 0) c->redirect = v != 0;
+            else
+              goto bad_icache;
+          }
+        free(copy);
+        return SIM_RC_OK;
+      bad_icache:
+        free(copy);
+        sim_io_eprintf(sd, "invalid --bica-icache: `%s' (expected NAME=VALUE,... with lines, line, ways, width, "
+                       "latency, assemble, prefetch, redirect)\n", arg);
+        return SIM_RC_FAIL;
+      }
 
     case OPTION_NO_MULTIPLY:
       BREW_SIM_CPU (STATE_CPU(sd, 0))->sim_state.no_multiply = true;
@@ -1716,11 +1756,25 @@ static const OPTION brew_options[] =
   {
     {"timing", required_argument, NULL, OPTION_TIMING },
     '\0',
-    "espresso|none",
+    "espresso|bica|none",
     "Cycle model. 'espresso' times execution as the Espresso core would (a port of its RTL pipeline, fetch and "
     "bus interface): --profile-model reports the cycles and Brew's profile where they went, --trace-insn each "
     "instruction's cycle of entry into execute. With --model espresso, memory decodes as on Espresso (8-bit "
-    "non-DRAM bus with wait states below 0x04000000); with the default model, all memory is DRAM. Default none.",
+    "non-DRAM bus with wait states below 0x04000000); with the default model, all memory is DRAM. 'bica' is "
+    "Espresso with an instruction cache instead of its instruction buffer (a design study, see --bica-icache). "
+    "Default none.",
+    brew_option_handler,
+    NULL
+  },
+  {
+    {"bica-icache", required_argument, NULL, OPTION_BICA_ICACHE },
+    '\0',
+    "NAME=VALUE,...",
+    "Bica's instruction cache (--timing=bica): lines=8 (lines in all), line=16 (bytes per line, filled by one "
+    "burst), ways=1 (LRU), width=2 (16-bit words a lookup delivers per cycle), latency=1 (cycles from lookup to "
+    "the instruction queue), assemble=1 (queue words the instruction assembler takes per cycle, up to 3), "
+    "prefetch=0 (1: fill the next line while the cache is idle), redirect=1 (look a taken branch's target up in "
+    "the cycle the branch reaches fetch; 0: the cycle after).",
     brew_option_handler,
     NULL
   },
@@ -1753,6 +1807,9 @@ SIM_RC brew_options_init(SIM_DESC sd)
   // Defaults for the options stored on the first CPU (allocated by now)
   BREW_SIM_CPU (STATE_CPU(sd, 0))->console_base = ANACHRON_UART_BASE;
   BREW_SIM_CPU (STATE_CPU(sd, 0))->simctl_base = ANACHRON_GPIO_4_BASE;
+  BREW_SIM_CPU (STATE_CPU(sd, 0))->bica_icache = (espresso_timing_icache)
+    { .lines = 8, .line_bytes = 16, .ways = 1, .width = 2, .latency = 1, .assemble = 1, .prefetch = false,
+      .redirect = true };
   if (sim_add_option_table (sd, NULL, brew_options) != SIM_RC_OK)
     return SIM_RC_FAIL;
   //sim_module_add_init_fn (sd, dv_sockser_init);

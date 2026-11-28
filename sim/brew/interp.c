@@ -377,7 +377,16 @@ brew_timing_profile_info(sim_cpu *scpu)
 
   if (!BREW_SIM_CPU (STATE_CPU (CPU_STATE (scpu), 0))->timing_espresso || !PROFILE_MODEL_P (scpu))
     return;
-  brew_profile_printf(scpu, "Espresso Timing (--timing=espresso)\n\n");
+  struct brew_sim_cpu *cpu0 = BREW_SIM_CPU (STATE_CPU (CPU_STATE (scpu), 0));
+  if (cpu0->timing_bica)
+    {
+      const espresso_timing_icache *c = &cpu0->bica_icache;
+      brew_profile_printf(scpu, "Bica Timing (--timing=bica: lines=%d,line=%d,ways=%d,width=%d,latency=%d,"
+                          "assemble=%d,prefetch=%d,redirect=%d)\n\n", c->lines, c->line_bytes, c->ways, c->width,
+                          c->latency, c->assemble, c->prefetch, c->redirect);
+    }
+  else
+    brew_profile_printf(scpu, "Espresso Timing (--timing=espresso)\n\n");
   if (BREW_SIM_CPU (scpu)->espresso_timing == NULL)
     {
       brew_profile_printf(scpu, "  Total: 0 cycles\n\n");
@@ -403,6 +412,16 @@ brew_timing_profile_info(sim_cpu *scpu)
   brew_profile_printf(scpu, "  %-34s %14s\n", "  thrown away by branches:", COUNT_STR(b0, st.fetch_dropped));
   brew_profile_printf(scpu, "  %-34s %14s\n", "Data transfers (16-bit):", COUNT_STR(b0, st.mem_beats));
   brew_profile_printf(scpu, "  %-34s %14s\n", "DRAM refresh cycles:", COUNT_STR(b0, st.refresh));
+  if (cpu0->timing_bica)
+    {
+      uint64_t lookups = st.ic_reads + st.ic_misses + st.ic_fill_waits;
+      brew_profile_printf(scpu, "\n  Instruction cache:\n");
+      brew_profile_printf(scpu, "  %-34s %14s\n", "Cycles delivering words:", COUNT_STR(b0, st.ic_reads));
+      brew_profile_printf(scpu, "  %-34s %14s %7.2f%%\n", "Misses (line fills):", COUNT_STR(b0, st.ic_misses),
+                          lookups ? 100.0 * st.ic_misses / lookups : 0.0);
+      brew_profile_printf(scpu, "  %-34s %14s\n", "Cycles waiting for a line fill:", COUNT_STR(b0, st.ic_fill_waits));
+      brew_profile_printf(scpu, "  %-34s %14s\n", "Prefetched lines:", COUNT_STR(b0, st.ic_prefetches));
+    }
   if (st.resyncs != 0)
     brew_profile_printf(scpu, "  %-34s %14s\n", "Model resynchronisations:", COUNT_STR(b0, st.resyncs));
   brew_profile_printf(scpu, "\n");
@@ -518,8 +537,23 @@ timing_step(sim_cpu *scpu, uint32_t pc, uint16_t insn_code)
   uint64_t cycle;
 
   if (cpu->espresso_timing == NULL)
-    cpu->espresso_timing = espresso_timing_new(brew_timing_read_insn_word, scpu,
-                                               brew_model_has_espresso_map(scpu));
+    {
+      struct brew_sim_cpu *cpu0 = BREW_SIM_CPU (STATE_CPU (CPU_STATE (scpu), 0));
+      if (cpu0->timing_bica)
+        {
+          cpu->espresso_timing = espresso_timing_new_bica(brew_timing_read_insn_word, scpu,
+                                                          brew_model_has_espresso_map(scpu),
+                                                          &cpu0->bica_icache);
+          if (cpu->espresso_timing == NULL)
+            sim_engine_abort(CPU_STATE (scpu), scpu, NULL_CIA,
+                             "invalid --bica-icache configuration (lines a multiple of ways, at most 1024; "
+                             "line 4..64 bytes, a power of two; width 1..8 and at most a line; latency 1..4; "
+                             "assemble 1..3)");
+        }
+      else
+        cpu->espresso_timing = espresso_timing_new(brew_timing_read_insn_word, scpu,
+                                                   brew_model_has_espresso_map(scpu));
+    }
   insn.pc = pc;
   insn.len = brew_insn_len(insn_code);
   // As the core's do_branch: a written PC, even if it is the next instruction's
