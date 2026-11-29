@@ -57,7 +57,8 @@ typedef struct
 } espresso_timing_stats;
 
 /* Bica: Espresso with its instruction buffer replaced by an instruction
-   cache (a design study; there is no RTL yet).  */
+   cache (a design study; the RTL is anachron's rtl/espresso/icache.py, which
+   implements width=1, latency=1, assemble=1, redirect=1, prefetch=0).  */
 typedef struct
 {
   int lines;            /* cache lines in all (8) */
@@ -69,6 +70,10 @@ typedef struct
   bool prefetch;        /* fill the next line while the cache is idle (false) */
   bool redirect;        /* look a taken branch's target up in the cycle do_branch reaches fetch,
                            instead of the cycle after (true) */
+  bool cwf;             /* critical word first: a demand fill starts at the missed word and wraps
+                           around in the line (true; false: from the line's first word) */
+  bool abandon;         /* a taken branch to another line stops the running fill from requesting more
+                           words; the line keeps those that arrive (true; false: a fill always completes) */
 } espresso_timing_icache;
 
 /* Creates a model.  READ_INSN_WORD reads a 16-bit instruction word at a

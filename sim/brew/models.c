@@ -1692,6 +1692,8 @@ static SIM_RC brew_option_handler(SIM_DESC sd, sim_cpu *scpu, int opt, char *arg
             else if (strcmp(item, "assemble") == 0) c->assemble = v;
             else if (strcmp(item, "prefetch") == 0) c->prefetch = v != 0;
             else if (strcmp(item, "redirect") == 0) c->redirect = v != 0;
+            else if (strcmp(item, "cwf") == 0) c->cwf = v != 0;
+            else if (strcmp(item, "abandon") == 0) c->abandon = v != 0;
             else
               goto bad_icache;
           }
@@ -1700,7 +1702,7 @@ static SIM_RC brew_option_handler(SIM_DESC sd, sim_cpu *scpu, int opt, char *arg
       bad_icache:
         free(copy);
         sim_io_eprintf(sd, "invalid --bica-icache: `%s' (expected NAME=VALUE,... with lines, line, ways, width, "
-                       "latency, assemble, prefetch, redirect)\n", arg);
+                       "latency, assemble, prefetch, redirect, cwf, abandon)\n", arg);
         return SIM_RC_FAIL;
       }
 
@@ -1774,7 +1776,9 @@ static const OPTION brew_options[] =
     "burst), ways=1 (LRU), width=2 (16-bit words a lookup delivers per cycle), latency=1 (cycles from lookup to "
     "the instruction queue), assemble=1 (queue words the instruction assembler takes per cycle, up to 3), "
     "prefetch=0 (1: fill the next line while the cache is idle), redirect=1 (look a taken branch's target up in "
-    "the cycle the branch reaches fetch; 0: the cycle after).",
+    "the cycle the branch reaches fetch; 0: the cycle after), cwf=1 (critical word first: a fill starts at the "
+    "missed word and wraps around; 0: from the line's first word), abandon=1 (a taken branch to another line stops "
+    "the running fill; 0: a fill always completes).",
     brew_option_handler,
     NULL
   },
@@ -1809,7 +1813,7 @@ SIM_RC brew_options_init(SIM_DESC sd)
   BREW_SIM_CPU (STATE_CPU(sd, 0))->simctl_base = ANACHRON_GPIO_4_BASE;
   BREW_SIM_CPU (STATE_CPU(sd, 0))->bica_icache = (espresso_timing_icache)
     { .lines = 8, .line_bytes = 16, .ways = 1, .width = 2, .latency = 1, .assemble = 1, .prefetch = false,
-      .redirect = true };
+      .redirect = true, .cwf = true, .abandon = true };
   if (sim_add_option_table (sd, NULL, brew_options) != SIM_RC_OK)
     return SIM_RC_FAIL;
   //sim_module_add_init_fn (sd, dv_sockser_init);

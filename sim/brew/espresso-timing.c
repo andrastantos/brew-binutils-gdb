@@ -253,7 +253,10 @@ struct espresso_timing
      false for Espresso).  It feeds the InstQueue: a lookup reads up to
      cfg.width words of one line at the fetch pointer, which reach the queue
      cfg.latency cycles later.  A miss fills the whole line with one burst
-     on the fetch port; words are usable as they arrive.  */
+     on the fetch port (with cfg.cwf from the missed word, wrapping around);
+     words are usable as they arrive.  With cfg.abandon a taken branch to
+     another line stops the fill: the requested words still arrive and are
+     kept, and a later miss on a missing word fills the line again.  */
   struct
   {
     bool on;
@@ -265,9 +268,11 @@ struct espresso_timing
     uint64_t used[IC_MAX_LINES];    /* last use, for LRU */
     uint32_t addr;                  /* fetch pointer, in words */
     bool fill;                      /* a line fill is in progress */
+    bool fill_stop;                 /* abandoned: request no more, wait for the requested ones */
     int fill_slot;
-    uint32_t fill_req_addr;         /* next word to request, in words */
-    int fill_req_left, fill_rsp;    /* words still to request; words received */
+    uint32_t fill_line;             /* line number being filled */
+    int fill_start;                 /* word of the line requested first */
+    int fill_req, fill_rsp;         /* words requested; words received */
     int pipe_n[IC_MAX_LAT];         /* words read, per stage between lookup and queue */
     uint32_t pipe_a[IC_MAX_LAT][IC_MAX_WIDTH];
   } ic;
@@ -401,11 +406,15 @@ ic_find (struct espresso_timing *t, uint32_t ln)
   return -1;
 }
 
-/* Bica: start filling line LN (a free or the least recently used way).  */
+/* Bica: start filling line LN from word START: the slot already holding
+   part of it, or a free or the least recently used way.  */
 static void
-ic_start_fill (struct espresso_timing *t, uint32_t ln)
+ic_start_fill (struct espresso_timing *t, uint32_t ln, int start)
 {
-  int base = (int) (ln % t->ic.sets) * t->ic.cfg.ways, slot = base;
+  int base = (int) (ln % t->ic.sets) * t->ic.cfg.ways, slot = ic_find (t, ln);
+  if (slot >= 0)
+    goto have_slot;
+  slot = base;
   for (int w = 0; w < t->ic.cfg.ways; ++w)
     {
       if (!t->ic.allocated[base + w])
@@ -419,11 +428,14 @@ ic_start_fill (struct espresso_timing *t, uint32_t ln)
   t->ic.allocated[slot] = true;
   t->ic.tag[slot] = ln;
   t->ic.valid[slot] = 0;
+ have_slot:
   t->ic.used[slot] = t->cycle;
   t->ic.fill = true;
+  t->ic.fill_stop = false;
   t->ic.fill_slot = slot;
-  t->ic.fill_req_addr = ln * t->ic.line_words;
-  t->ic.fill_req_left = t->ic.line_words;
+  t->ic.fill_line = ln;
+  t->ic.fill_start = start;
+  t->ic.fill_req = 0;
   t->ic.fill_rsp = 0;
 }
 
@@ -482,9 +494,11 @@ cycle (struct espresso_timing *t)
   /* InstBuffer request.  */
   uint32_t target_w = t->target_r >> 1;
   bool oopb = do_branch_r && ((t->ib_addr & 0x7fffffff) >> PAGE_BITS) != ((target_w & 0x7fffffff) >> PAGE_BITS);
-  bool fetch_req_valid = t->ic.on ? t->ic.fill && t->ic.fill_req_left > 0
+  bool fetch_req_valid = t->ic.on ? t->ic.fill && !t->ic.fill_stop && t->ic.fill_req < t->ic.line_words
                                     : t->ib_request && !t->ib_page_limit && !oopb;
-  uint32_t fetch_req_addr = t->ic.on ? t->ic.fill_req_addr : t->ib_addr;
+  uint32_t fetch_req_addr = t->ic.on ? t->ic.fill_line * t->ic.line_words
+                                       + (t->ic.fill_start + t->ic.fill_req) % t->ic.line_words
+                                     : t->ib_addr;
 
   /* Execute stage 1 output (registered) towards the memory unit.  */
   bool stage_1_valid = t->s1_buf;
@@ -676,6 +690,7 @@ cycle (struct espresso_timing *t)
   int ic_read_slot = -1;
   uint32_t ic_read_addr = 0;   /* where the lookup reads, in words */
   int64_t ic_fill_line = -1;   /* line whose fill starts this cycle */
+  int ic_fill_start = 0;       /* and the word it starts with */
   bool ic_prefetch = false;
   int as_extra = 0;
   /* Bica with a wider assembler (cfg.assemble words a cycle): the further
@@ -721,16 +736,25 @@ cycle (struct espresso_timing *t)
                   ic_read_addr = a;
                   ++t->stats.ic_reads;
                 }
-              else
+              else if (t->ic.fill && t->ic.fill_slot == slot)
                 ++t->stats.ic_fill_waits;
-              if (t->ic.cfg.prefetch && may_fill && ic_find (t, ln + 1) < 0)
+              else if (may_fill)
+                {
+                  /* Part of an abandoned fill: fill the line again.  */
+                  ic_fill_line = ln;
+                  ic_fill_start = t->ic.cfg.cwf ? off : 0;
+                }
+              if (t->ic.cfg.prefetch && may_fill && ic_fill_line < 0 && ic_find (t, ln + 1) < 0)
                 {
                   ic_fill_line = ln + 1;
                   ic_prefetch = true;
                 }
             }
           else if (may_fill)
-            ic_fill_line = ln;
+            {
+              ic_fill_line = ln;
+              ic_fill_start = t->ic.cfg.cwf ? off : 0;
+            }
         }
     }
 
@@ -949,17 +973,19 @@ cycle (struct espresso_timing *t)
   if (t->ic.on)
     {
       int lat = t->ic.cfg.latency;
+      bool was_filling = t->ic.fill;
       if (t->ic.fill && ib_adv_rsp)
-        {
-          t->ic.valid[t->ic.fill_slot] |= 1u << t->ic.fill_rsp;
-          if (++t->ic.fill_rsp == t->ic.line_words)
-            t->ic.fill = false;
-        }
+        t->ic.valid[t->ic.fill_slot] |= 1u << ((t->ic.fill_start + t->ic.fill_rsp++) % t->ic.line_words);
       if (t->ic.fill && fetch_req_advance)
-        {
-          ++t->ic.fill_req_addr;
-          --t->ic.fill_req_left;
-        }
+        ++t->ic.fill_req;
+      if (t->ic.fill && (t->ic.fill_stop ? t->ic.fill_req == t->ic.fill_rsp
+                                         : t->ic.fill_rsp == t->ic.line_words))
+        t->ic.fill = false;
+      /* A taken branch to another line abandons the fill (from the next
+         cycle: in this one its request may still go out).  */
+      if (was_filling && do_branch_r && t->ic.cfg.abandon
+          && target_w / t->ic.line_words != t->ic.fill_line)
+        t->ic.fill_stop = true;
       for (int k = lat - 1; k > 0; --k)
         {
           t->ic.pipe_n[k] = t->ic.pipe_n[k - 1];
@@ -982,7 +1008,7 @@ cycle (struct espresso_timing *t)
         }
       if (ic_fill_line >= 0)
         {
-          ic_start_fill (t, (uint32_t) ic_fill_line);
+          ic_start_fill (t, (uint32_t) ic_fill_line, ic_fill_start);
           if (ic_prefetch)
             ++t->stats.ic_prefetches;
           else
