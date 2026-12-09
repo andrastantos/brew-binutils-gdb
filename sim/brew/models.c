@@ -64,47 +64,19 @@ static const uint16_t ESPRESSO_CSR_PMEM_LIMIT_REG      = 0x0081;
 static const uint16_t ESPRESSO_CSR_DMEM_BASE_REG       = 0x0082;
 static const uint16_t ESPRESSO_CSR_DMEM_LIMIT_REG      = 0x0083;
 
-static const uint16_t ESPRESSO_CSR_BUS_IF_CFG_REG      = 0x0200;
-
-static const uint16_t ESPRESSO_CSR_DMA_CHA_0_ADDR      = 0x0300;
-static const uint16_t ESPRESSO_CSR_DMA_CHA_0_LIMIT     = 0x0301;
-static const uint16_t ESPRESSO_CSR_DMA_CHA_0_CONFIG    = 0x0302;
-static const uint16_t ESPRESSO_CSR_DMA_CHA_0_STATUS    = 0x0303;
-static const uint16_t ESPRESSO_CSR_DMA_CHA_1_ADDR      = 0x0304;
-static const uint16_t ESPRESSO_CSR_DMA_CHA_1_LIMIT     = 0x0305;
-static const uint16_t ESPRESSO_CSR_DMA_CHA_1_CONFIG    = 0x0306;
-static const uint16_t ESPRESSO_CSR_DMA_CHA_1_STATUS    = 0x0307;
-static const uint16_t ESPRESSO_CSR_DMA_CHA_2_ADDR      = 0x0308;
-static const uint16_t ESPRESSO_CSR_DMA_CHA_2_LIMIT     = 0x0309;
-static const uint16_t ESPRESSO_CSR_DMA_CHA_2_CONFIG    = 0x030a;
-static const uint16_t ESPRESSO_CSR_DMA_CHA_2_STATUS    = 0x030b;
-static const uint16_t ESPRESSO_CSR_DMA_CHA_3_ADDR      = 0x030c;
-static const uint16_t ESPRESSO_CSR_DMA_CHA_3_LIMIT     = 0x030d;
-static const uint16_t ESPRESSO_CSR_DMA_CHA_3_CONFIG    = 0x030e;
-static const uint16_t ESPRESSO_CSR_DMA_CHA_3_STATUS    = 0x030f;
+// The Espresso core's CSRs (anachron docs/cpu_espresso/csr_summary.rst; RTL
+// rtl/espresso/rtl: bus_if.py, dma.py, timer.py, split_bus.py). Below 0x8000
+// they are SCHEDULER-only. There are no event counters (0x8100...: unused).
+static const uint16_t ESPRESSO_CSR_BUS_IF_CFG_REG      = 0x0200; // bits 12..0, reset 0x80
+static const uint32_t ESPRESSO_BUS_IF_CFG_MASK         = 0x1fff;
+static const uint16_t ESPRESSO_CSR_DMA_BASE            = 0x0300; // + 4i: addr, limit, config, status
 static const uint16_t ESPRESSO_CSR_DMA_INT_STAT        = 0x0310;
-
+static const uint32_t ESPRESSO_DMA_CONFIG_MASK         = 0x7f;
+static const int      ESPRESSO_DMA_CHANNELS            = 4;      // the default build
 static const uint16_t ESPRESSO_CSR_TIMER_VAL_LIMIT     = 0x0400;
 static const uint16_t ESPRESSO_CSR_TIMER_INT_STATUS    = 0x0401;
 static const uint16_t ESPRESSO_CSR_TIMER_CTRL          = 0x0402;
-
-static const uint16_t ESPRESSO_CSR_EVENT_SELECT_REG_0  = 0x8100;
-static const uint16_t ESPRESSO_CSR_EVENT_CNT_REG_0     = 0x8102;
-static const uint16_t ESPRESSO_CSR_EVENT_SELECT_REG_1  = 0x8103;
-static const uint16_t ESPRESSO_CSR_EVENT_CNT_REG_1     = 0x8104;
-static const uint16_t ESPRESSO_CSR_EVENT_SELECT_REG_2  = 0x8105;
-static const uint16_t ESPRESSO_CSR_EVENT_CNT_REG_2     = 0x8106;
-static const uint16_t ESPRESSO_CSR_EVENT_SELECT_REG_3  = 0x8107;
-static const uint16_t ESPRESSO_CSR_EVENT_CNT_REG_3     = 0x8108;
-static const uint16_t ESPRESSO_CSR_EVENT_SELECT_REG_4  = 0x8109;
-static const uint16_t ESPRESSO_CSR_EVENT_CNT_REG_4     = 0x810a;
-static const uint16_t ESPRESSO_CSR_EVENT_SELECT_REG_5  = 0x810b;
-static const uint16_t ESPRESSO_CSR_EVENT_CNT_REG_5     = 0x810c;
-static const uint16_t ESPRESSO_CSR_EVENT_SELECT_REG_6  = 0x810d;
-static const uint16_t ESPRESSO_CSR_EVENT_CNT_REG_6     = 0x810e;
-static const uint16_t ESPRESSO_CSR_EVENT_SELECT_REG_7  = 0x810f;
-static const uint16_t ESPRESSO_CSR_EVENT_CNT_REG_7     = 0x8110;
-
+static const uint16_t ESPRESSO_CSR_SPLTBUS_CFG         = 0x0500;
 
 static const uint32_t ANACHRON_IO_GPIO_BASE     = 0x00010000;
 static const uint32_t ANACHRON_IO_APB_BASE      = 0x00020000;
@@ -1128,8 +1100,10 @@ static void brew_model_handle_exception(sim_cpu *scpu)
     }
 }
 
-static void brew_model_handle_interrupt(sim_cpu *scpu)
+static bool brew_model_handle_interrupt(sim_cpu *scpu)
 {
+  BREW_SIM_CPU (scpu)->sim_state.woi = false;   // no interrupts: woi does nothing
+  return false;
 }
 
 static void brew_model_reset_cpu(sim_cpu *scpu, bool is_user_mode_sim)
@@ -1202,6 +1176,23 @@ typedef struct espresso_model_info {
   uint32_t pmem_limit;
   uint32_t dmem_base;
   uint32_t dmem_limit;
+  uint32_t bus_if_cfg;
+  uint32_t spltbus_cfg;
+  // DMA controller: no peripheral ever requests a transfer in the simulation,
+  // so an active channel stays active and no channel interrupt is ever raised.
+  uint32_t dma_addr[4];
+  uint32_t dma_limit[4];
+  uint32_t dma_config[4];
+  bool dma_active[4];
+  uint32_t dma_int_stat;
+  // Timer (timer.py): the count is 0 at timer_start and reaches the limit every
+  // limit + 1 cycles; timer_checked is the time up to which reaching it has
+  // been accounted for.
+  uint32_t timer_limit;
+  uint64_t timer_start;
+  uint64_t timer_checked;
+  bool timer_enabled;
+  bool timer_pending;
   char *rom_buffer;
   char *ram_buffer;
   char *rom_fw_name;
@@ -1479,44 +1470,141 @@ static void espresso_model_write_mem(sim_cpu *scpu, uint32_t vma, int length, ui
 }
 
 
+// Accounts for the timer reaching its limit up to now: with the interrupt
+// enabled that sets the pending bit (timer.py: reached & enabled).
+static void espresso_timer_update(sim_cpu *scpu, espresso_model_info *mi)
+{
+  uint64_t now = BREW_SIM_CPU (scpu)->sim_state.time;
+  uint64_t period = (uint64_t)mi->timer_limit + 1;
+  uint64_t first = mi->timer_start + mi->timer_limit;   // the first time the count equals the limit
+
+  if (mi->timer_enabled && now >= first)
+    {
+      // The limit is reached at first + k * period: was one in (timer_checked, now]?
+      uint64_t k_now = (now - first) / period;
+      if (mi->timer_checked < first || (mi->timer_checked - first) / period < k_now)
+        mi->timer_pending = true;
+    }
+  mi->timer_checked = now;
+}
+
+static uint32_t espresso_timer_count(sim_cpu *scpu, espresso_model_info *mi)
+{
+  uint64_t now = BREW_SIM_CPU (scpu)->sim_state.time;
+  return (uint32_t)((now - mi->timer_start) % ((uint64_t)mi->timer_limit + 1));
+}
+
+// The CSRs reachable at ADDR in the current mode: in TASK mode an access to x
+// goes to x | 0x8000, so only the 0x8000 page is reachable.
+static uint16_t espresso_csr_addr(sim_cpu *scpu, uint16_t addr)
+{
+  return BREW_SIM_CPU (scpu)->sim_state.is_task_mode ? (addr | 0x8000) : addr;
+}
+
 static void espresso_model_write_csr(sim_cpu *scpu, uint16_t addr, uint32_t data)
 {
-  SIM_DESC sd = CPU_STATE(scpu);
-  espresso_model_info *model_info = (espresso_model_info *)(BREW_SIM_CPU (scpu)->model_info);
+  espresso_model_info *mi = (espresso_model_info *)(BREW_SIM_CPU (scpu)->model_info);
+
+  addr = espresso_csr_addr(scpu, addr);
+  if (addr >= ESPRESSO_CSR_DMA_BASE && addr < ESPRESSO_CSR_DMA_BASE + 4 * ESPRESSO_DMA_CHANNELS)
+    {
+      int ch = (addr - ESPRESSO_CSR_DMA_BASE) / 4;
+      switch ((addr - ESPRESSO_CSR_DMA_BASE) % 4)
+        {
+        case 0: mi->dma_addr[ch] = data; mi->dma_active[ch] = true; break;   // activates the channel
+        case 1: mi->dma_limit[ch] = data; break;
+        case 2: mi->dma_config[ch] = data & ESPRESSO_DMA_CONFIG_MASK; mi->dma_active[ch] = false; break;
+        default: break;                                                     // status: read-only
+        }
+      return;
+    }
   switch (addr) {
-    case ESPRESSO_CSR_PMEM_BASE_REG:  model_info->pmem_base  = data & (0x0fffffff) & ~1023; break;
-    case ESPRESSO_CSR_PMEM_LIMIT_REG: model_info->pmem_limit = data & (0x0fffffff) & ~1023; break;
-    case ESPRESSO_CSR_DMEM_BASE_REG:  model_info->dmem_base  = data & (0x0fffffff) & ~1023; break;
-    case ESPRESSO_CSR_DMEM_LIMIT_REG: model_info->dmem_limit = data & (0x0fffffff) & ~1023; break;
-    default:
-      brew_model_write_csr(scpu, addr, data);
-    break;
+    case ESPRESSO_CSR_PMEM_BASE_REG:  mi->pmem_base  = data & (0x0fffffff) & ~1023; break;
+    case ESPRESSO_CSR_PMEM_LIMIT_REG: mi->pmem_limit = data & (0x0fffffff) & ~1023; break;
+    case ESPRESSO_CSR_DMEM_BASE_REG:  mi->dmem_base  = data & (0x0fffffff) & ~1023; break;
+    case ESPRESSO_CSR_DMEM_LIMIT_REG: mi->dmem_limit = data & (0x0fffffff) & ~1023; break;
+    case ESPRESSO_CSR_BUS_IF_CFG_REG: mi->bus_if_cfg = data & ESPRESSO_BUS_IF_CFG_MASK; break;
+    case ESPRESSO_CSR_DMA_INT_STAT:   mi->dma_int_stat &= ~data; break;
+    case ESPRESSO_CSR_TIMER_VAL_LIMIT:
+      espresso_timer_update(scpu, mi);
+      mi->timer_limit = data;
+      mi->timer_start = BREW_SIM_CPU (scpu)->sim_state.time;
+      mi->timer_checked = mi->timer_start;
+      break;
+    case ESPRESSO_CSR_TIMER_INT_STATUS:
+      espresso_timer_update(scpu, mi);
+      if (data & 1)
+        mi->timer_pending = false;
+      break;
+    case ESPRESSO_CSR_TIMER_CTRL:
+      espresso_timer_update(scpu, mi);
+      mi->timer_enabled = data & 1;
+      break;
+    case ESPRESSO_CSR_SPLTBUS_CFG:    mi->spltbus_cfg = data; break;
+    default: break;   // unused addresses (and the read-only ones) ignore writes
   }
 }
 
 static uint32_t espresso_model_read_csr(sim_cpu *scpu, uint16_t addr)
 {
-  SIM_DESC sd = CPU_STATE(scpu);
-  espresso_model_info *model_info = (espresso_model_info *)(BREW_SIM_CPU (scpu)->model_info);
+  espresso_model_info *mi = (espresso_model_info *)(BREW_SIM_CPU (scpu)->model_info);
+
+  addr = espresso_csr_addr(scpu, addr);
+  if (addr >= ESPRESSO_CSR_DMA_BASE && addr < ESPRESSO_CSR_DMA_BASE + 4 * ESPRESSO_DMA_CHANNELS)
+    {
+      int ch = (addr - ESPRESSO_CSR_DMA_BASE) / 4;
+      switch ((addr - ESPRESSO_CSR_DMA_BASE) % 4)
+        {
+        case 0: return mi->dma_addr[ch];
+        case 1: return mi->dma_limit[ch];
+        case 2: return mi->dma_config[ch];
+        default:  // bit 0 active, 1 request pending (never: no peripheral), 2 interrupt pending
+          return (mi->dma_active[ch] ? 1 : 0) | (((mi->dma_int_stat >> ch) & 1) << 2);
+        }
+    }
   switch (addr) {
-    case ESPRESSO_CSR_PMEM_BASE_REG:  return model_info->pmem_base  & (0x0fffffff) & ~1023;
-    case ESPRESSO_CSR_PMEM_LIMIT_REG: return model_info->pmem_limit & (0x0fffffff) & ~1023;
-    case ESPRESSO_CSR_DMEM_BASE_REG:  return model_info->dmem_base  & (0x0fffffff) & ~1023;
-    case ESPRESSO_CSR_DMEM_LIMIT_REG: return model_info->dmem_limit & (0x0fffffff) & ~1023;
-    default: return brew_model_read_csr(scpu, addr);
+    case BREW_CSR_ECAUSE:
+    case BREW_CSR_EADDR:
+    case BREW_CSR_MARCH:
+    case BREW_CSR_CAPABILITY:         return brew_model_read_csr(scpu, addr);
+    case ESPRESSO_CSR_PMEM_BASE_REG:  return mi->pmem_base;
+    case ESPRESSO_CSR_PMEM_LIMIT_REG: return mi->pmem_limit;
+    case ESPRESSO_CSR_DMEM_BASE_REG:  return mi->dmem_base;
+    case ESPRESSO_CSR_DMEM_LIMIT_REG: return mi->dmem_limit;
+    case ESPRESSO_CSR_BUS_IF_CFG_REG: return mi->bus_if_cfg;
+    case ESPRESSO_CSR_DMA_INT_STAT:   return mi->dma_int_stat;
+    case ESPRESSO_CSR_TIMER_VAL_LIMIT: return espresso_timer_count(scpu, mi);
+    case ESPRESSO_CSR_TIMER_INT_STATUS: espresso_timer_update(scpu, mi); return mi->timer_pending ? 1 : 0;
+    case ESPRESSO_CSR_TIMER_CTRL:     return mi->timer_enabled ? 1 : 0;
+    case ESPRESSO_CSR_SPLTBUS_CFG:    return mi->spltbus_cfg;
+    default:                          return 0;   // unused addresses read 0
   }
-  SIM_ASSERT(false);
-  return 0;
 }
 
 static void espresso_model_reset_cpu(sim_cpu *scpu, bool is_user_mode_sim)
 {
   espresso_model_info *model_info = (espresso_model_info *)(BREW_SIM_CPU (scpu)->model_info);
+  int ch;
 
   brew_model_reset_cpu(scpu, is_user_mode_sim);
 
   model_info->pmem_base = 0;
   model_info->dmem_base = 0;
+  model_info->bus_if_cfg = 0x80;
+  model_info->spltbus_cfg = 0;
+  for (ch = 0; ch < 4; ++ch)
+    {
+      model_info->dma_addr[ch] = 0;
+      model_info->dma_limit[ch] = 0;
+      model_info->dma_config[ch] = 0;
+      model_info->dma_active[ch] = false;
+    }
+  model_info->dma_int_stat = 0;
+  model_info->timer_limit = 0;
+  model_info->timer_start = BREW_SIM_CPU (scpu)->sim_state.time;
+  model_info->timer_checked = model_info->timer_start;
+  model_info->timer_enabled = false;
+  model_info->timer_pending = false;
   if (is_user_mode_sim)
     {
       // Setting $sp and limit registers to a minimally useful environment
@@ -1533,46 +1621,63 @@ static void espresso_model_reset_cpu(sim_cpu *scpu, bool is_user_mode_sim)
 
 static void espresso_model_handle_exception(sim_cpu *scpu)
 {
+  brew_sim_state *sim_state = &BREW_SIM_CPU (scpu)->sim_state;
+
+  // A SCHEDULER-mode exception restarts execution at address 0 in SCHEDULER
+  // mode, like a reset but keeping the CSRs (csr_ecause tells the two apart).
+  if (STATE_ENVIRONMENT(CPU_STATE(scpu)) == OPERATING_ENVIRONMENT && !sim_state->is_task_mode)
+    {
+      sim_state->nspc = 0;
+      sim_state->nis_task_mode = false;
+      return;
+    }
   brew_model_handle_exception(scpu);
-//  brew_sim_state *sim_state = &BREW_SIM_CPU (scpu)->sim_state;
-//  SIM_DESC sd = CPU_STATE(scpu);
-//  // TODO: don't forget to set ntpc, nspc, nis_task_mode as appropriate
-//  if (!sim_state->is_task_mode)
-//    {
-//      sim_engine_halt(sd, scpu, NULL, sim_state->tpc, sim_stopped, SIM_SIGTRAP);
-//    }
-//  switch (STATE_ENVIRONMENT(sd))
-//    {
-//    case USER_ENVIRONMENT:
-//    case VIRTUAL_ENVIRONMENT:
-//      // All but the SYSCALL exception are fatal in user-mode sim
-//      switch(sim_state->ecause)
-//        {
-//        case BREW_EXCEPTION_HWI:               sim_engine_halt(sd, scpu, NULL, sim_state->tpc, sim_stopped, SIM_SIGILL); break;
-//        case BREW_EXCEPTION_FILL:              sim_engine_halt(sd, scpu, NULL, sim_state->tpc, sim_stopped, SIM_SIGILL); break;
-//        case BREW_EXCEPTION_BREAK:             sim_engine_halt(sd, scpu, NULL, sim_state->tpc, sim_stopped, SIM_SIGTRAP); break;
-//        case BREW_EXCEPTION_SYSCALL:           user_mode_handle_syscall(sd, scpu); break;
-//        case BREW_EXCEPTION_SWI_3:             sim_engine_halt(sd, scpu, NULL, sim_state->tpc, sim_stopped, SIM_SIGILL); break;
-//        case BREW_EXCEPTION_SWI_4:             sim_engine_halt(sd, scpu, NULL, sim_state->tpc, sim_stopped, SIM_SIGILL); break;
-//        case BREW_EXCEPTION_SWI_5:             sim_engine_halt(sd, scpu, NULL, sim_state->tpc, sim_stopped, SIM_SIGILL); break;
-//        case BREW_EXCEPTION_SWI_6:             sim_engine_halt(sd, scpu, NULL, sim_state->tpc, sim_stopped, SIM_SIGILL); break;
-//        case BREW_EXCEPTION_SWI_7:             sim_engine_halt(sd, scpu, NULL, sim_state->tpc, sim_stopped, SIM_SIGILL); break;
-//        case BREW_EXCEPTION_UNKNOWN_INST:      sim_engine_halt(sd, scpu, NULL, sim_state->tpc, sim_stopped, SIM_SIGILL); break;
-//        case BREW_EXCEPTION_TYPE:              sim_engine_halt(sd, scpu, NULL, sim_state->tpc, sim_stopped, SIM_SIGILL); break;
-//        case BREW_EXCEPTION_UNALIGNED:         sim_engine_halt(sd, scpu, NULL, sim_state->tpc, sim_stopped, SIM_SIGSEGV); break;
-//        default:                               sim_engine_halt(sd, scpu, NULL, sim_state->tpc, sim_stopped, SIM_SIGNONE); break;
-//        }
-//      break;
-//    case OPERATING_ENVIRONMENT:
-//      // In system mode simulations, we simply switch to scheduler mode
-//      sim_state->nis_task_mode = false;
-//    default:
-//      SIM_ASSERT(false);
-//    }
 }
 
-static void espresso_model_handle_interrupt(sim_cpu *scpu)
+// Before each instruction: woi, then interrupts. The interrupt request is the
+// timer's pending bit (the DMA controller never raises one here, and nothing
+// drives n_int). In TASK mode it is taken in place of the instruction as
+// exc_hwi; in SCHEDULER mode it only sets csr_ecause, for polling.
+static bool espresso_model_handle_interrupt(sim_cpu *scpu)
 {
+  brew_sim_state *sim_state = &BREW_SIM_CPU (scpu)->sim_state;
+  espresso_model_info *mi = (espresso_model_info *)(BREW_SIM_CPU (scpu)->model_info);
+  bool int_req;
+
+  espresso_timer_update(scpu, mi);
+  int_req = mi->timer_pending || mi->dma_int_stat != 0;
+  if (sim_state->woi)
+    {
+      // The woi completes when an interrupt is requested: skip to the timer
+      // reaching its limit, the only source that can raise one.
+      sim_state->woi = false;
+      if (!int_req)
+        {
+          uint64_t period = (uint64_t)mi->timer_limit + 1;
+          uint64_t first = mi->timer_start + mi->timer_limit;
+          uint64_t now = sim_state->time;
+          if (!mi->timer_enabled)
+            {
+              SIM_DESC sd = CPU_STATE(scpu);
+              sim_io_eprintf(sd, "woi: no interrupt can arrive (timer interrupt disabled); stopping\n");
+              sim_engine_halt(sd, scpu, NULL, sim_state->is_task_mode ? sim_state->tpc : sim_state->spc,
+                              sim_stopped, SIM_SIGTRAP);
+            }
+          sim_state->time = now < first ? first : first + ((now - first) / period + 1) * period;
+          espresso_timer_update(scpu, mi);
+          int_req = mi->timer_pending;
+        }
+    }
+  if (!int_req)
+    return false;
+  sim_state->csr_ecause = BREW_EXCEPTION_HWI;
+  if (!sim_state->is_task_mode)
+    return false;
+  // TASK mode: an exception between instructions; csr_eaddr is where $tpc points.
+  sim_state->csr_eaddr = sim_state->tpc;
+  sim_state->is_task_mode = sim_state->nis_task_mode = false;
+  sim_state->ll_valid = false;
+  return true;
 }
 
 void espresso_model_init(sim_cpu *scpu)
@@ -1606,6 +1711,8 @@ void espresso_model_init(sim_cpu *scpu)
   model_functions->handle_interrupt = espresso_model_handle_interrupt;
   model_functions->rsqrt_fp16 = brew_rsqrt_fp16;
   model_functions->rsqrt = brew_rsqrt;
+  // The Espresso core implements only the type-less INT32 subset.
+  BREW_SIM_CPU (scpu)->sim_state.no_types = true;
 
   // Set up the simulator for this CPU (sim_model_set calls us once per CPU).
   // That needs 'sd', which is only populated if the model is the default one

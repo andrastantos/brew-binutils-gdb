@@ -124,6 +124,8 @@ const char * brew_reg_names[16] =
 #define MAKE_INT(l0, type) (brew_typed_reg) { l0, type }
 
 #define UNKNOWN { CLASS(UNKNOWN); SIM(sim_state->ecause = BREW_EXCEPTION_UNKNOWN_INST); if (fpr) print_unknown_insn(fpr, strm_or_buffer, insn_code, field_e, length); return; }
+// Instructions outside the type-less INT32 subset, on a core without them (no_types).
+#define NO_TYPES_UNKNOWN if (scpu != NULL && sim_state->no_types) UNKNOWN
 
 
 static const int field_c_to_bit_map[] =
@@ -1010,7 +1012,7 @@ brew_sim_insn(struct _sim_cpu *scpu, brew_sim_state *sim_state, uint16_t insn_co
               if (brew_pattern_match(insn_code, "7000")) { CLASS(EXCEPTION); SIM(sim_state->ecause =  BREW_EXCEPTION_SWI_7); INST("swi 7"); }
 
               if (brew_pattern_match(insn_code, "8000")) { CLASS(BRANCH); SIM(sim_state->nis_task_mode = true); INST("stm"); }
-              if (brew_pattern_match(insn_code, "9000")) { CLASS(POWER); INST("woi"); }
+              if (brew_pattern_match(insn_code, "9000")) { CLASS(POWER); SIM(sim_state->woi = true); INST("woi"); }
               if (brew_pattern_match(insn_code, "a000")) { CLASS(POWER); INST("pflush"); }
               UNKNOWN;
             }
@@ -1047,12 +1049,12 @@ brew_sim_insn(struct _sim_cpu *scpu, brew_sim_state *sim_state, uint16_t insn_co
           if (brew_pattern_match(insn_code, ".04.")) { SIM(CLASS(BIT); SIM_REGD_T = not_op(SIM_REG(FIELD_A))); INST("%s <- ~%s", REG_D, REG_A); }
           if (brew_pattern_match(insn_code, ".05.")) { SIM(CLASS(BIT); SIM_REGD_T = bse_op(SIM_REG(FIELD_A))); INST("%s <- bse %s", REG_D, REG_A); }
           if (brew_pattern_match(insn_code, ".06.")) { SIM(CLASS(BIT); SIM_REGD_T = wse_op(SIM_REG(FIELD_A))); INST("%s <- wse %s", REG_D, REG_A); }
-          if (brew_pattern_match(insn_code, ".07.")) { SIM(CLASS(ARITH); SIM_REGD_T = popcnt_op(SIM_REG(FIELD_A))); INST("%s <- popcnt %s", REG_D, REG_A); }
-          if (brew_pattern_match(insn_code, ".08.")) { SIM(CLASS(FP); SIM_REGD_T = reciprocal_op(SIM_REG(FIELD_A))); INST("%s <- 1 / %s", REG_D, REG_A); }
-          if (brew_pattern_match(insn_code, ".09.")) { SIM(CLASS(FP); SIM_REGD_T = rsqrt_op(SIM_REG(FIELD_A), sim_state)); INST("%s <- rsqrt %s", REG_D, REG_A); }
-          if (brew_pattern_match(insn_code, ".0c.")) { SIM(CLASS(TYPE); if ((SIM_REG(FIELD_A).val & 0xf) != BREW_REG_TYPE_MASK) SIM_REGD_T = MAKE_INT(L32_0(SIM_REG(FIELD_D)), SIM_REG(FIELD_A).val & 0xf)); INST("type %s <- %s", REG_D, REG_A); }
-          if (brew_pattern_match(insn_code, ".0d.")) { SIM(CLASS(TYPE); SIM_REGD_T = MAKE_INT(SIM_REG(FIELD_A).type, BREW_REG_TYPE_INT32)); INST("%s <- type %s", REG_D, REG_A); }
-          if (brew_pattern_match(insn_code, ".0e.")) { SIM(CLASS(TYPE); if (FIELD_A != BREW_REG_TYPE_MASK) SIM_REGD_T = MAKE_INT(L32_0(SIM_REG(FIELD_D)), FIELD_A)); INST("type %s <- %s", REG_D, brew_reg_type_name(FIELD_A)); }
+          if (brew_pattern_match(insn_code, ".07.")) { NO_TYPES_UNKNOWN; SIM(CLASS(ARITH); SIM_REGD_T = popcnt_op(SIM_REG(FIELD_A))); INST("%s <- popcnt %s", REG_D, REG_A); }
+          if (brew_pattern_match(insn_code, ".08.")) { NO_TYPES_UNKNOWN; SIM(CLASS(FP); SIM_REGD_T = reciprocal_op(SIM_REG(FIELD_A))); INST("%s <- 1 / %s", REG_D, REG_A); }
+          if (brew_pattern_match(insn_code, ".09.")) { NO_TYPES_UNKNOWN; SIM(CLASS(FP); SIM_REGD_T = rsqrt_op(SIM_REG(FIELD_A), sim_state)); INST("%s <- rsqrt %s", REG_D, REG_A); }
+          if (brew_pattern_match(insn_code, ".0c.")) { NO_TYPES_UNKNOWN; SIM(CLASS(TYPE); if ((SIM_REG(FIELD_A).val & 0xf) != BREW_REG_TYPE_MASK) SIM_REGD_T = MAKE_INT(L32_0(SIM_REG(FIELD_D)), SIM_REG(FIELD_A).val & 0xf)); INST("type %s <- %s", REG_D, REG_A); }
+          if (brew_pattern_match(insn_code, ".0d.")) { NO_TYPES_UNKNOWN; SIM(CLASS(TYPE); SIM_REGD_T = MAKE_INT(SIM_REG(FIELD_A).type, BREW_REG_TYPE_INT32)); INST("%s <- type %s", REG_D, REG_A); }
+          if (brew_pattern_match(insn_code, ".0e.")) { NO_TYPES_UNKNOWN; SIM(CLASS(TYPE); if (FIELD_A != BREW_REG_TYPE_MASK) SIM_REGD_T = MAKE_INT(L32_0(SIM_REG(FIELD_D)), FIELD_A)); INST("type %s <- %s", REG_D, brew_reg_type_name(FIELD_A)); }
 
           // immediate branch
           if (brew_pattern_match(insn_code, "20ef")) { SIM(CLASS(BRANCH); SIM_PC_T = field_e); INST("$pc <- %u (0x%x)", field_e, field_e); }
@@ -1073,6 +1075,7 @@ brew_sim_insn(struct _sim_cpu *scpu, brew_sim_state *sim_state, uint16_t insn_co
 
           // bulk type load immediate
           if (brew_pattern_match(insn_code, "80ef") || brew_pattern_match(insn_code, "90ef")) {
+            NO_TYPES_UNKNOWN;
             int reg_ofs = (FIELD_D == 9) ? 8 : 0;
             SIM(CLASS(TYPE));
             char regs[1024];
@@ -1112,7 +1115,7 @@ brew_sim_insn(struct _sim_cpu *scpu, brew_sim_state *sim_state, uint16_t insn_co
         case 0x8: if (scpu != NULL && sim_state->no_shift) UNKNOWN; if (!binary_op(scpu, sim_state, skip_print ? NULL : fpr, strm_or_buffer, insn_code, field_e, ">>>", srsh_op, "", CLASS_NAME(SHIFT), true)) break; return;
         case 0x9: if (scpu != NULL && sim_state->no_multiply) UNKNOWN; if (!binary_op(scpu, sim_state, skip_print ? NULL : fpr, strm_or_buffer, insn_code, field_e, "*", mul_op, "", CLASS_NAME(MUL), false)) break; return;
         case 0xa:
-          if (brew_pattern_match(insn_code, ".a..")) { CLASS(TYPE); SIM(SIM_REGD_T = type_conv_op(FIELD_A, SIM_REG(FIELD_B))); INST("%s <- %s %s", REG_D, brew_reg_type_name(FIELD_A), REG_B); }
+          if (brew_pattern_match(insn_code, ".a..")) { NO_TYPES_UNKNOWN; CLASS(TYPE); SIM(SIM_REGD_T = type_conv_op(FIELD_A, SIM_REG(FIELD_B))); INST("%s <- %s %s", REG_D, brew_reg_type_name(FIELD_A), REG_B); }
           UNKNOWN;
           break;
         case 0xb:
@@ -1170,6 +1173,7 @@ brew_sim_insn(struct _sim_cpu *scpu, brew_sim_state *sim_state, uint16_t insn_co
       if (FIELD_B < 0x4)
         {
           // bulk type load-store
+          NO_TYPES_UNKNOWN;
           int offset = decode_ones_complement(FIELD_A, 4) * 4;
           int reg_ofs = (FIELD_B & 1) == 0 ? 0 : 8;
           int reg_cnt = (FIELD_B & 1) == 0 ? 8 : 7;

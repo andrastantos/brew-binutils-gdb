@@ -559,6 +559,11 @@ static INLINE void post_exec(sim_cpu *scpu, uint16_t insn_code, uint32_t field_e
       timed_cycle = timing_step(scpu, pc, insn_code);
       timed = true;
     }
+  // Time: the cycle model's, or one cycle per instruction.
+  if (timed)
+    BREW_SIM_CPU (scpu)->sim_state.time = timed_cycle;
+  else
+    ++BREW_SIM_CPU (scpu)->sim_state.time;
 
   // Handle tracing
   if (TRACE_P(scpu, TRACE_INSN_IDX))
@@ -690,6 +695,18 @@ sim_engine_run(
   do
     {
       bool fetched = false;
+
+      // woi and interrupts (the model's): an interrupt taken in TASK mode is an
+      // exception in place of the next instruction.
+      if (BREW_SIM_CPU (scpu)->sim_state.model_functions.handle_interrupt(scpu))
+        {
+          if (TRACE_P(scpu, TRACE_INSN_IDX))
+            TRACE_INSN(scpu, "interrupt (exc_hwi) at $tpc: 0x%x, continuing in SCHEDULER mode at $spc: 0x%x",
+                       BREW_SIM_CPU (scpu)->sim_state.tpc, BREW_SIM_CPU (scpu)->sim_state.spc);
+          if (sim_events_tick (sd))
+            sim_events_process (sd);
+          continue;
+        }
 
       BREW_SIM_CPU (scpu)->sim_state.ecause = BREW_EXCEPTION_NONE;
       {

@@ -108,7 +108,9 @@ typedef void (*brew_handle_exception_ftype)(struct _sim_cpu *scpu);
 typedef void (*brew_reset_cpu_ftype)(struct _sim_cpu *scpu, bool is_user_mode_sim);
 typedef void (*brew_setup_sim_ftype)(struct sim_state *sd, struct _sim_cpu *scpu);
 typedef void (*brew_setup_sd_ftype)(struct sim_state *sd);
-typedef void (*brew_handle_interrupt_ftype)(struct _sim_cpu *scpu);
+// Called before each instruction; returns true if an interrupt was taken in its
+// place (an exception: the instruction isn't executed).
+typedef bool (*brew_handle_interrupt_ftype)(struct _sim_cpu *scpu);
 
 
 typedef _Float16 (*brew_rsqrt_fp16_ftype)(_Float16);
@@ -159,6 +161,18 @@ typedef struct {
   // exc_unknown_inst, as on a core built without the unit.
   bool no_multiply;
   bool no_shift;
+
+  // The core implements only the type-less INT32 subset (the Espresso system
+  // model): popcnt, 1 /, rsqrt and every type instruction raise
+  // exc_unknown_inst.
+  bool no_types;
+
+  // Set by woi; the model decides what waiting for an interrupt means.
+  bool woi;
+
+  // Core cycles since reset: the cycle model's count with --timing=espresso,
+  // otherwise one per instruction (the Espresso model's timer counts them).
+  uint64_t time;
 
   fprintf_ftype tracer;
   void *tracer_strm;
