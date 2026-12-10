@@ -1,26 +1,31 @@
-# The Espresso cycle model around indirect jumps through memory, back to back
-# with other branches - an indirect jump is decided when its load returns, and
-# the instructions behind it wait (the RTL's indirect_branch_lockout). The same
-# program as the RTL test rig's test_branch_ind (anachron/rtl/espresso/test),
-# whose cycles these are (6 later in the rig, which counts from reset), with
-# the fetch burst hold for loads and stores (anachron cfd2ad2). Each
-# block adds a bit to $r9, so the exit status is 0 only if no wrong path ran.
+# The Espresso cycle model around memory-indirect jumps ($pc, $tpc <- mem32,
+# call mem32, decided when the load returns) back to back with other
+# branches. In SCHEDULER mode, $tpc <- mem32 only loads $tpc and goes on with
+# the next instruction (the RTL took the loaded word as $spc too, until
+# anachron 2026-12-09). Each block adds a bit to $r9, so the exit status is 0
+# only if no wrong path ran. The trace gives the cycle each instruction
+# retired, counted from reset (the RTL test bench's trace prints them 9 later).
 # mach: brew
 # sim: --model espresso --environment operating --timing=espresso --trace-insn
 # ld: --section-start=.reset=0 -Ttext=0x08000000 -e 0
 # status: 0
-# output: *\[265\] \$spc: 0x8000070 *\[283\] \$spc: 0x800007e *\[285\] \$spc: 0x8000084 *
-# output: \[302\] \$spc: 0x800008e *\[304\] \$spc: 0x8000094 *\[319\] \$spc: 0x800009e *
-# output: \[330\] \$spc: 0x80000aa *\[332\] \$spc: 0x80000b0 *\[348\] \$spc: 0x8000160 *
-# output: \[359\] \$spc: 0x80000b4 *\[378\] \$spc: 0x8000160 *\[390\] \$spc: 0x80000b8 *
-# output: \[392\] \$spc: 0x80000be *\[400\] \$spc: 0x80000c2 *\[410\] \$spc: 0x80000cc *
-# output: \[416\] \$spc: 0x80000d0 *\[445\] \$spc: 0x80000da *\[447\] \$spc: 0x80000e0 *
-# output: \[455\] \$spc: 0x80000e4 *\[469\] \$spc: 0x80000e8 *\[470\] \$spc: 0x80000ee *
-# output: \[481\] \$spc: 0x80000fa *\[506\] \$spc: 0x8000104 *\[509\] \$spc: 0x800010a *
-# output: \[510\] \$spc: 0x800010e *\[525\] \$spc: 0x8000118 *\[528\] \$spc: 0x800011e *
-# output: \[539\] \$spc: 0x800012c *\[541\] \$spc: 0x8000132 *\[569\] \$spc: 0x8000136 *
-# output: \[571\] \$spc: 0x800013c *\[588\] \$spc: 0x8000140 *\[591\] \$spc: 0x8000146 *
-# output: \[592\] \$spc: 0x800014a *\[610\] \$spc: 0x800014e *
+# output: *\[113\] $spc: 0x0 *\[157\] $spc: 0x8000000 *\[160\] $spc: 0x8000006 *\[163\] $spc: 0x800000c *
+# output: \[169\] $spc: 0x8000012 *\[170\] $spc: 0x8000016 *\[180\] $spc: 0x800001c *\[181\] $spc: 0x8000020 *
+# output: \[191\] $spc: 0x8000026 *\[192\] $spc: 0x800002a *\[202\] $spc: 0x8000030 *\[203\] $spc: 0x8000034 *
+# output: \[213\] $spc: 0x800003a *\[214\] $spc: 0x800003e *\[224\] $spc: 0x8000044 *\[225\] $spc: 0x8000048 *
+# output: \[235\] $spc: 0x800004e *\[236\] $spc: 0x8000052 *\[246\] $spc: 0x8000058 *\[247\] $spc: 0x800005c *
+# output: \[257\] $spc: 0x8000062 *\[258\] $spc: 0x8000066 *\[270\] $spc: 0x800006c *\[276\] $spc: 0x8000070 *
+# output: \[282\] $spc: 0x800007e *\[290\] $spc: 0x8000084 *\[296\] $spc: 0x800008e *\[304\] $spc: 0x8000094 *
+# output: \[310\] $spc: 0x800009e *\[318\] $spc: 0x80000aa *\[326\] $spc: 0x80000b0 *\[330\] $spc: 0x8000160 *
+# output: \[343\] $spc: 0x80000b4 *\[347\] $spc: 0x8000160 *\[355\] $spc: 0x80000b8 *\[363\] $spc: 0x80000be *
+# output: \[364\] $spc: 0x80000c2 *\[377\] $spc: 0x80000cc *\[384\] $spc: 0x80000d0 *\[392\] $spc: 0x80000da *
+# output: \[400\] $spc: 0x80000e0 *\[407\] $spc: 0x80000e4 *\[411\] $spc: 0x80000e8 *\[414\] $spc: 0x80000ee *
+# output: \[427\] $spc: 0x80000fa *\[433\] $spc: 0x8000104 *\[435\] $spc: 0x800010a *\[443\] $spc: 0x800010e *
+# output: \[449\] $spc: 0x8000118 *\[451\] $spc: 0x800011e *\[459\] $spc: 0x800012c *\[467\] $spc: 0x8000132 *
+# output: \[473\] $spc: 0x8000136 *\[481\] $spc: 0x800013c *\[487\] $spc: 0x8000140 *\[493\] $spc: 0x8000146 *
+# output: \[499\] $spc: 0x800014a *\[505\] $spc: 0x800014e *\[508\] $spc: 0x8000154 *\[516\] $spc: 0x8000162 *
+# output: \[519\] $spc: 0x8000168 *
+
 .section .reset,"ax"
         $pc <- 0x08000000
 

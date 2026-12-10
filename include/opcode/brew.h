@@ -173,6 +173,9 @@ typedef struct {
   // Core cycles since reset: the cycle model's count with --timing=espresso,
   // otherwise one per instruction (the Espresso model's timer counts them).
   uint64_t time;
+  uint64_t time_skew;   // Cycles a woi skipped that the cycle model didn't count
+  uint64_t int_horizon; // Last cycle in which an interrupt preempts the next instruction (set by the cycle model)
+  uint64_t int_cycle;   // The cycle an interrupt taken in TASK mode was requested
 
   fprintf_ftype tracer;
   void *tracer_strm;

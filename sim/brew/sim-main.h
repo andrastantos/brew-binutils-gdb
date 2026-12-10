@@ -66,6 +66,9 @@ struct brew_sim_cpu {
   // created on the first instruction, on each.
   bool timing_espresso;
   struct espresso_timing *espresso_timing;
+  // --scheduler-exceptions=reset: an exception in SCHEDULER mode restarts at 0
+  // as the hardware does, instead of stopping the simulation.
+  bool scheduler_exc_reset;
 };
 
 #define BREW_SIM_CPU(cpu) ((struct brew_sim_cpu *) CPU_ARCH_DATA (cpu))

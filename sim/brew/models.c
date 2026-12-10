@@ -107,6 +107,7 @@ enum {
   OPTION_TIMING,
   OPTION_NO_MULTIPLY,
   OPTION_NO_SHIFT,
+  OPTION_SCHEDULER_EXCEPTIONS,
 };
 
 
@@ -1067,6 +1068,18 @@ static void brew_model_handle_exception(sim_cpu *scpu)
   // TODO: don't forget to set ntpc, nspc, nis_task_mode as appropriate
   if (!sim_state->is_task_mode)
     {
+      // An exception in SCHEDULER mode is almost always a bug in the program,
+      // so the simulation stops there. With --scheduler-exceptions=reset (the
+      // operating environment only) execution restarts at address 0 in
+      // SCHEDULER mode as on the hardware: like a reset, but keeping the CSRs
+      // (csr_ecause tells the two apart).
+      if (BREW_SIM_CPU (STATE_CPU(sd, 0))->scheduler_exc_reset
+          && STATE_ENVIRONMENT(sd) == OPERATING_ENVIRONMENT)
+        {
+          sim_state->nspc = 0;
+          sim_state->nis_task_mode = false;
+          return;
+        }
       sim_engine_halt(sd, scpu, NULL, sim_state->tpc, sim_stopped, SIM_SIGTRAP);
     }
   switch (STATE_ENVIRONMENT(sd))
@@ -1185,14 +1198,21 @@ typedef struct espresso_model_info {
   uint32_t dma_config[4];
   bool dma_active[4];
   uint32_t dma_int_stat;
-  // Timer (timer.py): the count is 0 at timer_start and reaches the limit every
-  // limit + 1 cycles; timer_checked is the time up to which reaching it has
-  // been accounted for.
+  // Timer (timer.py), in core cycles (sim_state.time): the count is 0 in cycle
+  // timer_start and reaches the limit every limit + 1 cycles; reaching it while
+  // enabled sets the pending bit from the next cycle. Ticks before cycle
+  // timer_checked are accounted for. CSR writes take effect in the cycle after
+  // the writing instruction retired, which is known only at the next
+  // instruction boundary (with the cycle model, the instruction is timed after
+  // it executed), so they wait in timer_w_* until then (espresso_timer_commit).
   uint32_t timer_limit;
   uint64_t timer_start;
   uint64_t timer_checked;
   bool timer_enabled;
   bool timer_pending;
+  bool timer_w_limit, timer_w_ctrl, timer_w_clear;
+  uint32_t timer_w_limit_val;
+  bool timer_w_ctrl_val;
   char *rom_buffer;
   char *ram_buffer;
   char *rom_fw_name;
@@ -1428,6 +1448,7 @@ bool brew_model_has_espresso_map(sim_cpu *scpu)
   return BREW_SIM_CPU (scpu)->sim_state.model_functions.read_inst == espresso_model_read_inst;
 }
 
+// Reads an instruction word without side effects (0 if it can't be fetched).
 uint16_t brew_timing_read_insn_word(void *cpu, uint32_t vaddr)
 {
   sim_cpu *scpu = cpu;
@@ -1454,6 +1475,29 @@ uint16_t brew_timing_read_insn_word(void *cpu, uint32_t vaddr)
   return buf[0] | (buf[1] << 8);
 }
 
+// What the cycle model (--timing=espresso) needs of the system model: the
+// TASK-mode translation bases, the fetch limit and bus_if_cfg_reg (the brew
+// model has none of them: no translation or protection, the reset value).
+void brew_timing_model_state(sim_cpu *scpu, uint32_t *pmem_base, uint32_t *dmem_base, uint32_t *pmem_limit,
+                             uint32_t *bus_cfg)
+{
+  if (brew_model_has_espresso_map(scpu))
+    {
+      espresso_model_info *mi = (espresso_model_info *)(BREW_SIM_CPU (scpu)->model_info);
+      *pmem_base = mi->pmem_base;
+      *dmem_base = mi->dmem_base;
+      *pmem_limit = mi->pmem_limit;
+      *bus_cfg = mi->bus_if_cfg;
+    }
+  else
+    {
+      *pmem_base = 0;
+      *dmem_base = 0;
+      *pmem_limit = 0x0ffffc00;
+      *bus_cfg = 0x80;
+    }
+}
+
 static void espresso_model_read_mem(sim_cpu *scpu, uint32_t vma, int length, uint32_t *value)
 {
   read_mem(scpu, vma, length, value, espresso_model_v2p_addr);
@@ -1470,28 +1514,89 @@ static void espresso_model_write_mem(sim_cpu *scpu, uint32_t vma, int length, ui
 }
 
 
-// Accounts for the timer reaching its limit up to now: with the interrupt
-// enabled that sets the pending bit (timer.py: reached & enabled).
-static void espresso_timer_update(sim_cpu *scpu, espresso_model_info *mi)
+// The first cycle >= FROM in which the count equals the limit.
+static uint64_t espresso_timer_next_reach(espresso_model_info *mi, uint64_t from)
 {
-  uint64_t now = BREW_SIM_CPU (scpu)->sim_state.time;
   uint64_t period = (uint64_t)mi->timer_limit + 1;
-  uint64_t first = mi->timer_start + mi->timer_limit;   // the first time the count equals the limit
+  uint64_t first = mi->timer_start + mi->timer_limit;
 
-  if (mi->timer_enabled && now >= first)
-    {
-      // The limit is reached at first + k * period: was one in (timer_checked, now]?
-      uint64_t k_now = (now - first) / period;
-      if (mi->timer_checked < first || (mi->timer_checked - first) / period < k_now)
-        mi->timer_pending = true;
-    }
+  if (from <= first)
+    return first;
+  return first + (from - first + period - 1) / period * period;
+}
+
+// Accounts for the ticks before cycle NOW: the pending bit as in cycle NOW.
+static void espresso_timer_update(espresso_model_info *mi, uint64_t now)
+{
+  if (now <= mi->timer_checked)
+    return;
+  if (mi->timer_enabled && espresso_timer_next_reach(mi, mi->timer_checked) < now)
+    mi->timer_pending = true;
   mi->timer_checked = now;
 }
 
-static uint32_t espresso_timer_count(sim_cpu *scpu, espresso_model_info *mi)
+// Applies the timer CSR writes of the instruction that retired in cycle
+// sim_state.time (W): they take effect in W + 1 (a tick in W still counts,
+// and beats a clear of the pending bit).
+static void espresso_timer_commit(sim_cpu *scpu, espresso_model_info *mi)
 {
-  uint64_t now = BREW_SIM_CPU (scpu)->sim_state.time;
+  uint64_t w = BREW_SIM_CPU (scpu)->sim_state.time;
+  bool tick_w;
+
+  if (!mi->timer_w_limit && !mi->timer_w_ctrl && !mi->timer_w_clear)
+    return;
+  espresso_timer_update(mi, w);
+  tick_w = mi->timer_enabled && espresso_timer_next_reach(mi, w) == w;
+  if (mi->timer_w_clear)
+    mi->timer_pending = tick_w;
+  else if (tick_w)
+    mi->timer_pending = true;
+  if (mi->timer_checked < w + 1)
+    mi->timer_checked = w + 1;
+  if (mi->timer_w_ctrl)
+    mi->timer_enabled = mi->timer_w_ctrl_val;
+  if (mi->timer_w_limit)
+    {
+      mi->timer_limit = mi->timer_w_limit_val;
+      mi->timer_start = w + 1;
+    }
+  mi->timer_w_limit = mi->timer_w_ctrl = mi->timer_w_clear = false;
+}
+
+// The cycle an instruction executing now does (the one after the last retirement).
+static uint64_t espresso_now(sim_cpu *scpu)
+{
+  return BREW_SIM_CPU (scpu)->sim_state.time + 1;
+}
+
+static uint32_t espresso_timer_count(espresso_model_info *mi, uint64_t now)
+{
+  if (now < mi->timer_start)
+    return 0;
   return (uint32_t)((now - mi->timer_start) % ((uint64_t)mi->timer_limit + 1));
+}
+
+// The first cycle >= CYCLE in which an interrupt is requested (for a woi
+// waiting from CYCLE on); CYCLE itself if none can come (the functional
+// model then stops at the woi).
+static uint64_t espresso_wake_cycle(sim_cpu *scpu, uint64_t cycle)
+{
+  espresso_model_info *mi = (espresso_model_info *)(BREW_SIM_CPU (scpu)->model_info);
+
+  espresso_timer_commit(scpu, mi);
+  espresso_timer_update(mi, cycle);
+  if (mi->timer_pending || mi->dma_int_stat != 0 || !mi->timer_enabled)
+    return cycle;
+  return espresso_timer_next_reach(mi, mi->timer_checked) + 1;
+}
+
+uint64_t brew_timing_wake_cycle(void *cpu, uint64_t cycle)
+{
+  sim_cpu *scpu = cpu;
+
+  if (!brew_model_has_espresso_map(scpu))
+    return cycle;
+  return espresso_wake_cycle(scpu, cycle);
 }
 
 // The CSRs reachable at ADDR in the current mode: in TASK mode an access to x
@@ -1525,20 +1630,17 @@ static void espresso_model_write_csr(sim_cpu *scpu, uint16_t addr, uint32_t data
     case ESPRESSO_CSR_DMEM_LIMIT_REG: mi->dmem_limit = data & (0x0fffffff) & ~1023; break;
     case ESPRESSO_CSR_BUS_IF_CFG_REG: mi->bus_if_cfg = data & ESPRESSO_BUS_IF_CFG_MASK; break;
     case ESPRESSO_CSR_DMA_INT_STAT:   mi->dma_int_stat &= ~data; break;
-    case ESPRESSO_CSR_TIMER_VAL_LIMIT:
-      espresso_timer_update(scpu, mi);
-      mi->timer_limit = data;
-      mi->timer_start = BREW_SIM_CPU (scpu)->sim_state.time;
-      mi->timer_checked = mi->timer_start;
+    case ESPRESSO_CSR_TIMER_VAL_LIMIT:   // restarts the count
+      mi->timer_w_limit = true;
+      mi->timer_w_limit_val = data;
       break;
-    case ESPRESSO_CSR_TIMER_INT_STATUS:
-      espresso_timer_update(scpu, mi);
+    case ESPRESSO_CSR_TIMER_INT_STATUS:  // W1C
       if (data & 1)
-        mi->timer_pending = false;
+        mi->timer_w_clear = true;
       break;
     case ESPRESSO_CSR_TIMER_CTRL:
-      espresso_timer_update(scpu, mi);
-      mi->timer_enabled = data & 1;
+      mi->timer_w_ctrl = true;
+      mi->timer_w_ctrl_val = data & 1;
       break;
     case ESPRESSO_CSR_SPLTBUS_CFG:    mi->spltbus_cfg = data; break;
     default: break;   // unused addresses (and the read-only ones) ignore writes
@@ -1573,8 +1675,8 @@ static uint32_t espresso_model_read_csr(sim_cpu *scpu, uint16_t addr)
     case ESPRESSO_CSR_DMEM_LIMIT_REG: return mi->dmem_limit;
     case ESPRESSO_CSR_BUS_IF_CFG_REG: return mi->bus_if_cfg;
     case ESPRESSO_CSR_DMA_INT_STAT:   return mi->dma_int_stat;
-    case ESPRESSO_CSR_TIMER_VAL_LIMIT: return espresso_timer_count(scpu, mi);
-    case ESPRESSO_CSR_TIMER_INT_STATUS: espresso_timer_update(scpu, mi); return mi->timer_pending ? 1 : 0;
+    case ESPRESSO_CSR_TIMER_VAL_LIMIT: return espresso_timer_count(mi, espresso_now(scpu));
+    case ESPRESSO_CSR_TIMER_INT_STATUS: espresso_timer_update(mi, espresso_now(scpu)); return mi->timer_pending ? 1 : 0;
     case ESPRESSO_CSR_TIMER_CTRL:     return mi->timer_enabled ? 1 : 0;
     case ESPRESSO_CSR_SPLTBUS_CFG:    return mi->spltbus_cfg;
     default:                          return 0;   // unused addresses read 0
@@ -1601,10 +1703,11 @@ static void espresso_model_reset_cpu(sim_cpu *scpu, bool is_user_mode_sim)
     }
   model_info->dma_int_stat = 0;
   model_info->timer_limit = 0;
-  model_info->timer_start = BREW_SIM_CPU (scpu)->sim_state.time;
-  model_info->timer_checked = model_info->timer_start;
+  model_info->timer_start = 0;
+  model_info->timer_checked = 0;
   model_info->timer_enabled = false;
   model_info->timer_pending = false;
+  model_info->timer_w_limit = model_info->timer_w_ctrl = model_info->timer_w_clear = false;
   if (is_user_mode_sim)
     {
       // Setting $sp and limit registers to a minimally useful environment
@@ -1619,21 +1722,6 @@ static void espresso_model_reset_cpu(sim_cpu *scpu, bool is_user_mode_sim)
     }
 }
 
-static void espresso_model_handle_exception(sim_cpu *scpu)
-{
-  brew_sim_state *sim_state = &BREW_SIM_CPU (scpu)->sim_state;
-
-  // A SCHEDULER-mode exception restarts execution at address 0 in SCHEDULER
-  // mode, like a reset but keeping the CSRs (csr_ecause tells the two apart).
-  if (STATE_ENVIRONMENT(CPU_STATE(scpu)) == OPERATING_ENVIRONMENT && !sim_state->is_task_mode)
-    {
-      sim_state->nspc = 0;
-      sim_state->nis_task_mode = false;
-      return;
-    }
-  brew_model_handle_exception(scpu);
-}
-
 // Before each instruction: woi, then interrupts. The interrupt request is the
 // timer's pending bit (the DMA controller never raises one here, and nothing
 // drives n_int). In TASK mode it is taken in place of the instruction as
@@ -1644,28 +1732,45 @@ static bool espresso_model_handle_interrupt(sim_cpu *scpu)
   espresso_model_info *mi = (espresso_model_info *)(BREW_SIM_CPU (scpu)->model_info);
   bool int_req;
 
-  espresso_timer_update(scpu, mi);
+  espresso_timer_commit(scpu, mi);
+  espresso_timer_update(mi, espresso_now(scpu));
   int_req = mi->timer_pending || mi->dma_int_stat != 0;
   if (sim_state->woi)
     {
-      // The woi completes when an interrupt is requested: skip to the timer
-      // reaching its limit, the only source that can raise one.
+      // The woi completes when an interrupt is requested (with the cycle
+      // model, it already waited for it there): skip to the timer reaching
+      // its limit, the only source that can raise one.
       sim_state->woi = false;
       if (!int_req)
         {
-          uint64_t period = (uint64_t)mi->timer_limit + 1;
-          uint64_t first = mi->timer_start + mi->timer_limit;
-          uint64_t now = sim_state->time;
-          if (!mi->timer_enabled)
+          uint64_t now = espresso_now(scpu);
+          uint64_t then = espresso_wake_cycle(scpu, now);
+
+          if (then == now)
             {
               SIM_DESC sd = CPU_STATE(scpu);
               sim_io_eprintf(sd, "woi: no interrupt can arrive (timer interrupt disabled); stopping\n");
               sim_engine_halt(sd, scpu, NULL, sim_state->is_task_mode ? sim_state->tpc : sim_state->spc,
                               sim_stopped, SIM_SIGTRAP);
             }
-          sim_state->time = now < first ? first : first + ((now - first) / period + 1) * period;
-          espresso_timer_update(scpu, mi);
+          sim_state->time_skew += then - now;   // the cycle model's clock doesn't see this wait
+          sim_state->time = then - 1;
+          espresso_timer_update(mi, then);
           int_req = mi->timer_pending;
+        }
+    }
+  // In TASK mode, an interrupt requested before the next instruction leaves
+  // decode (int_horizon, from the cycle model; else the next cycle) is taken
+  // in its place, in the cycle it is requested.
+  sim_state->int_cycle = espresso_now(scpu);
+  if (!int_req && sim_state->is_task_mode && sim_state->int_horizon > espresso_now(scpu))
+    {
+      uint64_t wake = espresso_wake_cycle(scpu, espresso_now(scpu));
+      if (wake > espresso_now(scpu) && wake <= sim_state->int_horizon)
+        {
+          espresso_timer_update(mi, wake);
+          int_req = mi->timer_pending;
+          sim_state->int_cycle = wake;
         }
     }
   if (!int_req)
@@ -1706,7 +1811,7 @@ void espresso_model_init(sim_cpu *scpu)
   model_functions->write_mem = espresso_model_write_mem;
   model_functions->write_csr = espresso_model_write_csr;
   model_functions->read_csr = espresso_model_read_csr;
-  model_functions->handle_exception = espresso_model_handle_exception;
+  model_functions->handle_exception = brew_model_handle_exception;
   model_functions->reset_cpu = espresso_model_reset_cpu;
   model_functions->handle_interrupt = espresso_model_handle_interrupt;
   model_functions->rsqrt_fp16 = brew_rsqrt_fp16;
@@ -1779,6 +1884,18 @@ static SIM_RC brew_option_handler(SIM_DESC sd, sim_cpu *scpu, int opt, char *arg
       BREW_SIM_CPU (STATE_CPU(sd, 0))->sim_state.no_shift = true;
       return SIM_RC_OK;
 
+    case OPTION_SCHEDULER_EXCEPTIONS:
+      if (strcmp(arg, "reset") == 0)
+        BREW_SIM_CPU (STATE_CPU(sd, 0))->scheduler_exc_reset = true;
+      else if (strcmp(arg, "stop") == 0)
+        BREW_SIM_CPU (STATE_CPU(sd, 0))->scheduler_exc_reset = false;
+      else
+        {
+          sim_io_eprintf(sd, "invalid --scheduler-exceptions: `%s' (expected stop or reset)\n", arg);
+          return SIM_RC_FAIL;
+        }
+      return SIM_RC_OK;
+
     case OPTION_ESPRESSO_ROM_FILE:
       if (arg == NULL) {
         sim_io_eprintf(sd, "FIXME: default ROM file is not implemented yet for --rom-file option\n");
@@ -1824,9 +1941,9 @@ static const OPTION brew_options[] =
     {"timing", required_argument, NULL, OPTION_TIMING },
     '\0',
     "espresso|none",
-    "Cycle model. 'espresso' times execution as the Espresso core would (a port of its RTL pipeline, fetch and "
-    "bus interface): --profile-model reports the cycles and Brew's profile where they went, --trace-insn each "
-    "instruction's cycle of entry into execute. With --model espresso, memory decodes as on Espresso (8-bit "
+    "Cycle model. 'espresso' times execution as the Espresso core would (a port of its RTL's fetch unit, execute "
+    "stage and bus interface): --profile-model reports the cycles and Brew's profile where they went, --trace-insn "
+    "the cycle each instruction retired. With --model espresso, memory decodes as on Espresso (8-bit "
     "non-DRAM bus with wait states below 0x04000000); with the default model, all memory is DRAM. Default none.",
     brew_option_handler,
     NULL
@@ -1847,6 +1964,16 @@ static const OPTION brew_options[] =
     NULL,
     "The core has no barrel shifter: the shift instructions raise exc_unknown_inst (an Espresso built without "
     "has_shift). csr_capability reports SHIFT_SUPPORT accordingly.",
+    brew_option_handler,
+    NULL
+  },
+  {
+    {"scheduler-exceptions", required_argument, NULL, OPTION_SCHEDULER_EXCEPTIONS },
+    '\0',
+    "stop|reset",
+    "What an exception in SCHEDULER mode does in the operating environment. 'stop' (the default) stops the "
+    "simulation with SIGTRAP; 'reset' restarts execution at address 0 in SCHEDULER mode, as the hardware does "
+    "(the CSRs keep their values: csr_ecause has the cause).",
     brew_option_handler,
     NULL
   },

@@ -388,19 +388,20 @@ brew_timing_profile_info(sim_cpu *scpu)
 #define TIMING_LINE(label, n) \
   brew_profile_printf(scpu, "  %-34s %14s %7.2f%%\n", label, COUNT_STR(b0, n), 100.0 * (n) / total)
   brew_profile_printf(scpu, "  %-34s %14s\n", "Total cycles:", COUNT_STR(b0, st.cycles));
-  brew_profile_printf(scpu, "  %-34s %14s\n", "Instructions entering execute:", COUNT_STR(b0, st.insns));
+  brew_profile_printf(scpu, "  %-34s %14s\n", "Instructions retired:", COUNT_STR(b0, st.insns));
   brew_profile_printf(scpu, "  %-34s %14.3f\n", "Cycles per instruction:", st.insns ? st.cycles / (double)st.insns : 0.0);
   brew_profile_printf(scpu, "\n  Where the cycles went (one reason per cycle):\n");
-  TIMING_LINE("An instruction entered execute:", st.insns);
-  TIMING_LINE("Refill after a taken branch:", st.stall_branch);
-  TIMING_LINE("Fetch starved decode:", st.stall_fetch);
-  TIMING_LINE("Waiting for a register:", st.stall_dep);
-  TIMING_LINE("Waiting for memory or the bus:", st.stall_mem);
-  TIMING_LINE("Multiply lockout:", st.stall_mult);
+  TIMING_LINE("An instruction retired:", st.insns);
+  TIMING_LINE("Refill after a redirect:", st.stall_branch);
+  TIMING_LINE("Waiting for instruction words:", st.stall_fetch);
+  TIMING_LINE("Loads, stores, indirect jumps:", st.stall_mem);
+  TIMING_LINE("Multiply steps:", st.stall_mult);
+  TIMING_LINE("CSR writes, woi:", st.stall_other);
+  TIMING_LINE("woi waiting for an interrupt:", st.stall_woi);
 #undef TIMING_LINE
   brew_profile_printf(scpu, "\n  Bus:\n");
   brew_profile_printf(scpu, "  %-34s %14s\n", "Instruction words fetched:", COUNT_STR(b0, st.fetch_beats));
-  brew_profile_printf(scpu, "  %-34s %14s\n", "  thrown away by branches:", COUNT_STR(b0, st.fetch_dropped));
+  brew_profile_printf(scpu, "  %-34s %14s\n", "  thrown away by redirects:", COUNT_STR(b0, st.fetch_dropped));
   brew_profile_printf(scpu, "  %-34s %14s\n", "Data transfers (16-bit):", COUNT_STR(b0, st.mem_beats));
   brew_profile_printf(scpu, "  %-34s %14s\n", "DRAM refresh cycles:", COUNT_STR(b0, st.refresh));
   if (st.resyncs != 0)
@@ -507,32 +508,28 @@ brew_profile_info(sim_cpu *scpu, bool verbose)
 
 #endif /* WITH_PROFILE_INSN_P */
 
-/* Feeds an executed instruction to the cycle model (--timing=espresso) and
-   returns the cycle it entered execute.  */
-static uint64_t
-timing_step(sim_cpu *scpu, uint32_t pc, uint16_t insn_code)
+/* The cycle model of the core (--timing=espresso), created on first use.  */
+static struct espresso_timing *
+timing_model(sim_cpu *scpu)
 {
   struct brew_sim_cpu *cpu = BREW_SIM_CPU (scpu);
-  brew_sim_state *sim_state = &cpu->sim_state;
-  espresso_timing_insn insn;
-  uint64_t cycle;
 
   if (cpu->espresso_timing == NULL)
-    cpu->espresso_timing = espresso_timing_new(brew_timing_read_insn_word, scpu,
-                                               brew_model_has_espresso_map(scpu));
-  insn.pc = pc;
-  insn.len = brew_insn_len(insn_code);
-  // As the core's do_branch: a written PC, even if it is the next instruction's
-  insn.taken = sim_state->pc_written || sim_state->nis_task_mode != sim_state->is_task_mode
-               || sim_state->ecause != BREW_EXCEPTION_NONE;
-  insn.next_pc = sim_state->nis_task_mode ? sim_state->ntpc : sim_state->nspc;
-  // The memory trace holds the instruction's data access, or its fetch.
-  insn.has_mem = cpu->mem_trace.is_valid
-                 && (cpu->mem_trace.addr < pc || cpu->mem_trace.addr >= pc + insn.len);
-  insn.mem_addr = cpu->mem_trace.addr;
-  cycle = espresso_timing_step(cpu->espresso_timing, &insn);
+    cpu->espresso_timing = espresso_timing_new(brew_model_has_espresso_map(scpu), brew_timing_wake_cycle, scpu);
+  return cpu->espresso_timing;
+}
+
+/* Feeds an instruction (or a TASK-mode interrupt, EXC) to the cycle model
+   and returns the cycle it retired.  */
+static uint64_t
+timing_feed(sim_cpu *scpu, espresso_timing_insn *insn)
+{
+  uint64_t cycle;
+
+  brew_timing_model_state(scpu, &insn->pmem_base, &insn->dmem_base, &insn->pmem_limit, &insn->bus_cfg);
+  cycle = espresso_timing_step(timing_model(scpu), insn);
   {
-    const espresso_timing_stats *st = espresso_timing_get_stats(cpu->espresso_timing);
+    const espresso_timing_stats *st = espresso_timing_get_stats(BREW_SIM_CPU (scpu)->espresso_timing);
     PROFILE_DATA *data = CPU_PROFILE_DATA (scpu);
 
     PROFILE_MODEL_TOTAL_CYCLES (data) = st->cycles;
@@ -540,6 +537,60 @@ timing_step(sim_cpu *scpu, uint32_t pc, uint16_t insn_code)
     PROFILE_MODEL_LOAD_STALL_CYCLES (data) = st->stall_mem;
   }
   return cycle;
+}
+
+/* Feeds an executed instruction to the cycle model and returns the cycle it
+   retired.  */
+static uint64_t
+timing_step(sim_cpu *scpu, uint32_t pc, uint16_t insn_code)
+{
+  struct brew_sim_cpu *cpu = BREW_SIM_CPU (scpu);
+  brew_sim_state *sim_state = &cpu->sim_state;
+  espresso_timing_insn insn;
+
+  memset(&insn, 0, sizeof(insn));
+  insn.pc = pc;
+  insn.insn = insn_code;
+  insn.len = brew_insn_len(insn_code);
+  // As the core's redirect: a written PC (even if it is the next instruction's),
+  // a mode change, an exception
+  insn.taken = sim_state->pc_written || sim_state->nis_task_mode != sim_state->is_task_mode
+               || sim_state->ecause != BREW_EXCEPTION_NONE;
+  insn.task_mode = sim_state->is_task_mode;
+  insn.next_task_mode = sim_state->nis_task_mode;
+  insn.next_pc = sim_state->nis_task_mode ? sim_state->ntpc : sim_state->nspc;
+  if (sim_state->ecause == BREW_EXCEPTION_NONE)
+    insn.exc = ESPRESSO_TIMING_EXC_NONE;
+  else if (sim_state->ecause == BREW_EXCEPTION_UNALIGNED || sim_state->ecause == ESPRESSO_EXCEPTION_MEM_AV)
+    insn.exc = ESPRESSO_TIMING_EXC_MEM;
+  else if (sim_state->ecause == ESPRESSO_EXCEPTION_INST_AV)
+    insn.exc = ESPRESSO_TIMING_EXC_FETCH;
+  else
+    insn.exc = ESPRESSO_TIMING_EXC_EXEC;
+  // The memory trace holds the instruction's data access, or its fetch.
+  insn.has_mem = cpu->mem_trace.is_valid
+                 && (cpu->mem_trace.addr < pc || cpu->mem_trace.addr >= pc + insn.len);
+  insn.mem_addr = cpu->mem_trace.addr;
+  return timing_feed(scpu, &insn);
+}
+
+/* An interrupt requested in cycle AT and taken in TASK mode at TPC,
+   continuing at SPC.  */
+static uint64_t
+timing_interrupt(sim_cpu *scpu, uint32_t tpc, uint32_t spc, uint64_t at)
+{
+  espresso_timing_insn insn;
+
+  memset(&insn, 0, sizeof(insn));
+  insn.at_cycle = at;
+  insn.pc = tpc;
+  insn.next_pc = spc;
+  insn.len = 2;
+  insn.exc = ESPRESSO_TIMING_EXC_INTERRUPT;
+  insn.taken = true;
+  insn.task_mode = true;
+  insn.next_task_mode = false;
+  return timing_feed(scpu, &insn);
 }
 
 static INLINE void post_exec(sim_cpu *scpu, uint16_t insn_code, uint32_t field_e, bool fetched, uint32_t non_branch_tpc, uint32_t non_branch_spc)
@@ -554,14 +605,15 @@ static INLINE void post_exec(sim_cpu *scpu, uint16_t insn_code, uint32_t field_e
   pc = BREW_SIM_CPU (scpu)->sim_state.is_task_mode ? BREW_SIM_CPU (scpu)->sim_state.tpc : BREW_SIM_CPU (scpu)->sim_state.spc;
 
   // Cycle model (the option is stored on the first CPU)
-  if (fetched && BREW_SIM_CPU (STATE_CPU (sd, 0))->timing_espresso)
+  // (a fetch that faulted is an exception raised at decode)
+  if (BREW_SIM_CPU (STATE_CPU (sd, 0))->timing_espresso)
     {
-      timed_cycle = timing_step(scpu, pc, insn_code);
+      timed_cycle = timing_step(scpu, pc, fetched ? insn_code : 0);
       timed = true;
     }
   // Time: the cycle model's, or one cycle per instruction.
   if (timed)
-    BREW_SIM_CPU (scpu)->sim_state.time = timed_cycle;
+    BREW_SIM_CPU (scpu)->sim_state.time = timed_cycle + BREW_SIM_CPU (scpu)->sim_state.time_skew;
   else
     ++BREW_SIM_CPU (scpu)->sim_state.time;
 
@@ -651,7 +703,8 @@ static INLINE void post_exec(sim_cpu *scpu, uint16_t insn_code, uint32_t field_e
       // The cycle model times an exception as a taken branch to where it went
       if (timed)
         espresso_timing_set_next_pc(BREW_SIM_CPU (scpu)->espresso_timing, pc,
-                                    sim_state->nis_task_mode ? sim_state->ntpc : sim_state->nspc);
+                                    sim_state->nis_task_mode ? sim_state->ntpc : sim_state->nspc,
+                                    sim_state->nis_task_mode);
     }
   // Update PC
   BREW_SIM_CPU (scpu)->sim_state.tpc = BREW_SIM_CPU (scpu)->sim_state.ntpc;
@@ -697,12 +750,28 @@ sim_engine_run(
       bool fetched = false;
 
       // woi and interrupts (the model's): an interrupt taken in TASK mode is an
-      // exception in place of the next instruction.
+      // exception in place of the next instruction. With the cycle model, one
+      // requested before that instruction would leave decode preempts it.
+      BREW_SIM_CPU (scpu)->sim_state.int_horizon = 0;
+      if (BREW_SIM_CPU (STATE_CPU (sd, 0))->timing_espresso && BREW_SIM_CPU (scpu)->sim_state.is_task_mode
+          && BREW_SIM_CPU (scpu)->espresso_timing != NULL)
+        BREW_SIM_CPU (scpu)->sim_state.int_horizon
+          = espresso_timing_decode_cycle(BREW_SIM_CPU (scpu)->espresso_timing,
+                                         brew_timing_read_insn_word(scpu, BREW_SIM_CPU (scpu)->sim_state.tpc))
+            + BREW_SIM_CPU (scpu)->sim_state.time_skew;
       if (BREW_SIM_CPU (scpu)->sim_state.model_functions.handle_interrupt(scpu))
         {
+          uint64_t cycle = 0;
+
+          if (BREW_SIM_CPU (STATE_CPU (sd, 0))->timing_espresso)
+            {
+              cycle = timing_interrupt(scpu, BREW_SIM_CPU (scpu)->sim_state.tpc, BREW_SIM_CPU (scpu)->sim_state.spc,
+                                       BREW_SIM_CPU (scpu)->sim_state.int_cycle - BREW_SIM_CPU (scpu)->sim_state.time_skew);
+              BREW_SIM_CPU (scpu)->sim_state.time = cycle + BREW_SIM_CPU (scpu)->sim_state.time_skew;
+            }
           if (TRACE_P(scpu, TRACE_INSN_IDX))
-            TRACE_INSN(scpu, "interrupt (exc_hwi) at $tpc: 0x%x, continuing in SCHEDULER mode at $spc: 0x%x",
-                       BREW_SIM_CPU (scpu)->sim_state.tpc, BREW_SIM_CPU (scpu)->sim_state.spc);
+            TRACE_INSN(scpu, "[%" PRIu64 "] interrupt (exc_hwi) at $tpc: 0x%x, continuing in SCHEDULER mode at $spc: 0x%x",
+                       cycle, BREW_SIM_CPU (scpu)->sim_state.tpc, BREW_SIM_CPU (scpu)->sim_state.spc);
           if (sim_events_tick (sd))
             sim_events_process (sd);
           continue;

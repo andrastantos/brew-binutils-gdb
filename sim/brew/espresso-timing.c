@@ -15,321 +15,159 @@ GNU General Public License for more details.
 You should have received a copy of the GNU General Public License
 along with this program.  If not, see <http://www.gnu.org/licenses/>.  */
 
-/* This is a port of the control logic of the Espresso RTL
-   (anachron/rtl/espresso: fetch.py, decode.py, reg_file.py, execute.py,
-   memory.py, bus_if.py), register by register: every function below names
-   the RTL module it follows, and the signal names are the RTL's.  The data
-   path is left out.  The model runs beside the functional simulator, which
-   tells it, in program order, which instructions executed, whether they
-   branched and where they accessed memory; everything else (instruction
-   lengths, register reads and reservations, execution units) the model
-   decodes itself from the instruction words, with the RTL's decode table
-   (espresso-decode.def), so that instructions fetched and decoded on the
-   wrong path behind a taken branch cost what they cost on the core.
+/* A cycle-by-cycle port of the control logic of the Espresso RTL
+   (anachron rtl/espresso/rtl, documented in docs/cpu_espresso: uarch.rst,
+   instruction_timing.rst, impl_bus.rst), in its default configuration:
+   8-word fetch queue, bursts of at least 4 words, 4 multiplier bits per
+   step, refresh generator, no DMA or split-bus traffic.
 
-   Each cycle first evaluates the combinational signals in dependency order
-   (requests to the bus interface, its arbitration and ready signals, the
-   memory unit, execute stage 2 and 1, the register file, decode, instruction
-   assembly, the instruction queue, the instruction buffer) and then commits
-   the next values of all registers at once, as a clock edge would.
+   The core has two stages.  Fetch (fetch.py) bursts instruction words into
+   the queue; execute (execute.py) decodes the instruction at the head of
+   the queue and completes it in the same cycle, unless it is a load, a
+   store or a memory-indirect jump (memory unit, mem_unit.py), a multiply
+   (8 steps), a CSR write (two cycles) or woi.  A taken branch, a mode
+   change or an exception redirects fetch and empties the queue.  Both share
+   the bus interface (bus_if.py): DRAM page-mode bursts, 8-bit non-DRAM
+   cycles with wait states, refresh cycles.
 
-   Not modelled: DMA, interrupts, exceptions (they are timed as taken
-   branches), CSR wait states (CSR accesses take the APB timing with no wait),
-   instruction fetch access violations, and the multiplier/shifter-less
-   configurations.  In the RTL, 'Select (c, a, b)' is 'c ? b : a'; the
-   comments quote RTL expressions in that form where it matters.
+   Execute runs only the instructions the functional simulator executed, in
+   order, so the model needs no instruction memory: the queue is a count of
+   words (wrong-path words matter only as bus traffic).  Each register is
+   computed for the next cycle from the current ones, as in the RTL.
 
-   Checked against the RTL (its test rig, anachron/rtl/espresso/test/rig.py,
-   with --model espresso --environment operating): the cycle every
-   instruction entered execute agrees exactly for the timing
-   microbenchmarks, random instruction mixes and compiled C kernels.
-   The RTL before anachron 6b5d63b didn't take an indirect jump through
-   memory ($pc <- mem32[...]) once the next instruction had entered execute
-   stage 1: the jump is decided when its load returns, from stage 1's
-   registers, which then held the next instruction.  The fix keeps the next
-   instruction out of stage 1 until the jump is decided
-   (indirect_branch_lockout), and so does this model.  Since anachron
-   cfd2ad2, fetch starts no new burst while a load or store is between
-   decode and the memory unit (mem_pending); before, a burst starting in
-   those cycles made the access wait for all of it.  */
-
-#include "espresso-timing.h"
+   Not modelled: DMA and split-bus requests (no peripherals), external wait
+   states (n_wait), an interrupt arriving while an instruction waits for its
+   words (the functional simulator decides at instruction boundaries).  */
 
 #include <stdlib.h>
 #include <string.h>
 
-/* Decode table.  */
+#include "espresso-timing.h"
 
-enum unit { U_ALU, U_SHIFT, U_MULT, U_BRANCH, U_BRANCH_IND, U_LD_ST, U_INVALID };
-enum ldst { L_NONE, L_LOAD, L_STORE, L_CSR_LOAD, L_CSR_STORE };
-enum mem_len { M_NONE, M_8, M_16, M_32 };
-enum { PRED_EQ, PRED_NOT_F, PRED_ANY, PRED_LT, PRED_GT };
-enum { REG_NONE = -1, REG_A = -2, REG_B = -3, REG_D = -4, REG_TINY_A = -5 };
+enum { QUEUE_WORDS = 8, MIN_BURST = 4, MUL_STEPS = 8 };
 
-typedef struct
-{
-  uint8_t pred_kind[4];   /* digits D, C, B, A */
-  uint8_t pred_val[4];
-  uint8_t unit, ldst, mem_len;
-  int8_t rd1, rd2, res;
-} decode_row;
+enum ex_state { EX_EXEC, EX_MEM, EX_MUL, EX_WOI, EX_CSRW };
 
-#define P_EQ(v) PRED_EQ, v
-#define P_NOT_F(v) PRED_NOT_F, v
-#define P_ANY(v) PRED_ANY, v
-#define P_LT(v) PRED_LT, v
-#define P_GT(v) PRED_GT, v
-#define R_NONE REG_NONE
-#define R_A REG_A
-#define R_B REG_B
-#define R_D REG_D
-#define R_TINY_A REG_TINY_A
-#define R_CONST(n) (n)
-#define ROW_PREDS(kd, vd, kc, vc, kb, vb, ka, va) { kd, kc, kb, ka }, { vd, vc, vb, va }
-#define ROW_PREDS_EXPAND(...) ROW_PREDS (__VA_ARGS__)
-#define ROW(comment, d, c, b, a, unit, ldst, rd1, rd2, res, len) \
-  { ROW_PREDS_EXPAND (d, c, b, a), unit, ldst, len, rd1, rd2, res },
-
-static const decode_row decode_rows[] =
-{
-#include "espresso-decode.def"
-};
-
-#undef ROW
-
-typedef struct
-{
-  uint8_t unit, ldst, mem_len;
-  int8_t rd1, rd2, res;   /* register numbers, -1 if not used */
-} decoded;
-
-static decoded decode_table[65536];
-static bool decode_table_ready;
-
-static bool
-pred_match (int kind, int val, int digit)
-{
-  switch (kind)
-    {
-    case PRED_EQ: return digit == val;
-    case PRED_NOT_F: return digit != 0xf;
-    case PRED_ANY: return true;
-    case PRED_LT: return digit < val;
-    case PRED_GT: return digit > val && digit != 0xf;
-    }
-  return false;
-}
-
-static int8_t
-reg_of (int8_t spec, uint16_t word)
-{
-  switch (spec)
-    {
-    case REG_NONE: return -1;
-    case REG_A: return word & 0xf;
-    case REG_B: return (word >> 4) & 0xf;
-    case REG_D: return (word >> 12) & 0xf;
-    case REG_TINY_A: return 12 | (word & 1);
-    default: return spec;
-    }
-}
-
-static void
-build_decode_table (void)
-{
-  if (decode_table_ready)
-    return;
-  for (unsigned w = 0; w < 65536; ++w)
-    {
-      int digits[4] = { (w >> 12) & 0xf, (w >> 8) & 0xf, (w >> 4) & 0xf, w & 0xf };
-      decoded *d = &decode_table[w];
-      /* No row: the RTL decodes an unknown instruction exception, which
-         goes through the branch unit and reads no registers.  */
-      d->unit = U_BRANCH;
-      d->ldst = L_NONE;
-      d->mem_len = M_NONE;
-      d->rd1 = d->rd2 = d->res = -1;
-      for (size_t r = 0; r < sizeof (decode_rows) / sizeof (decode_rows[0]); ++r)
-        {
-          const decode_row *row = &decode_rows[r];
-          int i;
-          for (i = 0; i < 4; ++i)
-            if (!pred_match (row->pred_kind[i], row->pred_val[i], digits[i]))
-              break;
-          if (i < 4)
-            continue;
-          d->unit = row->unit;
-          d->ldst = row->ldst;
-          d->mem_len = row->mem_len;
-          d->rd1 = reg_of (row->rd1, w);
-          d->rd2 = reg_of (row->rd2, w);
-          d->res = reg_of (row->res, w);
-          break;
-        }
-    }
-  decode_table_ready = true;
-}
-
-/* InstAssemble's inst_len: 1, 2 or 3 16-bit words.  */
-static int
-inst_words (uint16_t w)
-{
-  int d = (w >> 12) & 0xf, c = (w >> 8) & 0xf, b = (w >> 4) & 0xf, a = w & 0xf;
-  bool multi = d == 0xf || (c == 0xf && (b != 0xf || a == 0xf)) || (c == 0xe && a == 0xf)
-               || (c < 0xc && (b == 0xf || a == 0xf));
-  bool is32 = d == 0xf || a != 0xf;
-  return multi ? (is32 ? 2 : 3) : 1;
-}
-
-/* An instruction in the pipeline.  */
-typedef struct
-{
-  uint32_t addr;           /* byte address */
-  uint16_t word;           /* first word */
-  uint8_t words;           /* length in words */
-  decoded d;
-  bool bound;              /* matched to an instruction of the functional simulator */
-  espresso_timing_insn rec;
-} token;
-
-/* Bus interface (bus_if.py).  */
 enum bus_state
 {
-  BS_IDLE, BS_FIRST, BS_MIDDLE, BS_PRECHARGE, BS_ND_FIRST, BS_ND_WAIT, BS_ND_DUAL,
-  BS_ND_DUAL_FIRST, BS_ND_DUAL_WAIT, BS_ND_LAST, BS_REFRESH
+  B_IDLE, B_FIRST, B_MIDDLE, B_PRECHARGE, B_NR_FIRST, B_NR_WAIT, B_NR_DUAL, B_NR_DUAL_FIRST, B_NR_DUAL_WAIT,
+  B_NR_LAST, B_REFRESH
 };
-enum port { PORT_FETCH, PORT_MEM, PORT_REFRESH };
 
-enum asm_state { AS_HAVE_0, AS_NEED_1, AS_NEED_2, AS_HAVE_ALL };
+enum owner { OWN_FETCH, OWN_DATA, OWN_REFRESH };
 
-#define QUEUE_LEN 11        /* fetch_queue_length */
-#define FETCH_THRESHOLD 8   /* fetch_threshold */
-#define PAGE_BITS 7         /* InstBuffer page_bits (words) */
-#define REFRESH_DIVIDER 128 /* reset value of the DRAM refresh divider */
-#define MAX_OUTSTANDING 4
-#define MAX_RECORDS 8
+/* The core's registers that the model needs.  */
+typedef struct
+{
+  /* fetch */
+  uint32_t fetch_addr;      /* logical word address */
+  bool fetch_task;          /* the stream's mode (for its translation) */
+  int count, inflight, drop;
+  uint32_t av;              /* queue words fetched with an access violation: bit i = i-th from the head */
+  bool bursting, gap;
+  /* execute */
+  enum ex_state ex;
+  uint64_t woi_wake;        /* the cycle a waiting woi completes */
+  uint32_t maddr;           /* physical byte address of the access */
+  int mbeat, mrsp, mul_cnt;
+  /* bus interface */
+  enum bus_state bus;
+  enum owner owner;
+  bool rnw, nr_16bit;
+  int ws, ws_store;
+  bool fetch_rsp, data_rsp;
+  /* refresh generator */
+  int rtimer, owed;
+  uint32_t rrow;
+  uint32_t cfg;             /* bus_if_cfg_reg */
+} regs;
 
 struct espresso_timing
 {
-  uint16_t (*read_word) (void *ctx, uint32_t addr);
+  bool map;                 /* Espresso's memory map */
+  uint64_t (*wake_cycle) (void *ctx, uint64_t cycle);
   void *ctx;
-  bool memory_map;
-  uint64_t cycle;
-  /* Loads/stores that passed decode but weren't accepted by the memory
-     unit yet (Pipeline's mem_pending, 2 bits); fetch starts no new burst
-     while there are any.  */
-  int mem_pending;
-  espresso_timing_stats stats;
-
-  /* Instructions from the functional simulator not yet bound.  */
-  espresso_timing_insn records[MAX_RECORDS];
-  int rec_head, rec_count;
   bool started;
-  bool last_bound;          /* set by a cycle that bound a record */
-  uint64_t bound_cycle;
-  bool refill;              /* a branch was taken and no instruction entered execute since */
-  bool shadow;              /* a taken branch entered execute: what follows it until
-                               do_branch is on the wrong path */
-
-  /* Pipeline: do_branch is registered at the output of execute.  */
-  bool do_branch_r;
-  uint32_t target_r;        /* byte address */
-
-  /* InstBuffer.  */
-  uint32_t ib_addr;         /* fetch_addr, in words */
-  bool ib_request;          /* state == request */
-  bool ib_page_limit;
-  int ib_outstanding;
-  int ib_drop;
-  int ib_req_len;
-  bool ib_oopb_d;
-  uint32_t ib_out_addr[MAX_OUTSTANDING];   /* addresses of outstanding requests, oldest first */
-  int ib_out_count;
-
-  /* InstQueue (a Fifo plus its own free counter).  */
-  uint32_t q_addr[QUEUE_LEN];
-  int q_head, q_count;
-  int q_free;               /* empty_cnt */
-
-  /* InstAssemble.  */
-  int as_state;
-  token as_tok;
-  int as_need;              /* words still to come */
-
-  /* Decode output registers.  */
-  token dec_tok;
-
-  /* RegFile.  */
-  bool rf_outstanding_r;
-  bool rf_r1v_r, rf_r2v_r, rf_rsvv_r;
-  int8_t rf_r1a_r, rf_r2a_r, rf_rsva_r;
-  bool rf_rsv_registered_r;
-  uint16_t rf_board;
-  bool rf_wfw_r, rf_wfw_d, rf_out_buf_full;
-
-  /* ExecuteStage.  */
-  bool s1_was_branch, s2_was_branch;
-  bool lockout;
-  bool s1_buf;              /* stage_1_fsm buffer valid */
-  token s1_tok;
-  bool s2_buf;              /* stage_2_fsm buffer valid */
-  token s2_tok;
-  int s2_unit;              /* s2_exec_unit */
-  int s2_ldst;
-  bool s2_rrv;              /* s2_result_reg_addr_valid */
-  int8_t s2_res;            /* output_port.addr */
-  bool reg_en2_d;           /* Reg (stage_2_reg_en) */
-
-  /* MemoryStage.  */
-  bool mu_active, mu_pending, mu_gap;
-  bool mu_is_csr_r, mu_csr_pen, mu_csr_active;
-  bool mu_rnw_r, mu_pwrite_r;
-  int mu_byte_en_r;
-  uint32_t mu_next_addr;    /* words */
-
-  /* BusIf.  */
-  int bs_state;
-  int bs_arb_r;
-  bool bs_rnw;
-  int bs_ws, bs_ws_store;
-  bool bs_two;
-  int bs_refresh_counter;
-  bool bs_refresh_req;
-  bool bs_mem_pipe[2], bs_fetch_pipe[2];
+  regs r, n;                /* this cycle's registers, the next cycle's */
+  uint64_t cycle;
+  espresso_timing_insn rec; /* the instruction at the head of the queue */
+  bool pending;             /* rec retired in this cycle; the clock edge is still to come */
+  bool left_decode;         /* rec left decode in the last cycle evaluated */
+  bool redirected;          /* no instruction retired since the last redirect */
+  uint32_t pmem_base, pmem_limit;
+  espresso_timing_stats stats;
 };
 
-static void
-reset (struct espresso_timing *t, uint32_t pc)
+/* ---- the instruction at the head, decoded as decode.py */
+
+typedef struct
 {
-  uint16_t (*read_word) (void *, uint32_t) = t->read_word;
-  void *ctx = t->ctx;
-  bool memory_map = t->memory_map;
-  memset (t, 0, sizeof (*t));
-  t->read_word = read_word;
-  t->ctx = ctx;
-  t->memory_map = memory_map;
-  t->ib_addr = pc >> 1;
-  t->ib_req_len = FETCH_THRESHOLD;
-  t->q_free = QUEUE_LEN;
-  t->as_state = AS_HAVE_0;
-  t->s2_unit = U_INVALID;
-  t->bs_state = BS_IDLE;
-  t->bs_rnw = true;
-  t->rf_r1a_r = t->rf_r2a_r = t->rf_rsva_r = 0;
+  int words;
+  bool is_mem, is_mul, is_woi, is_csr_wr, is_store, is_sc;
+  int msize;                /* 0: 8, 1: 16, 2: 32 bits */
+} decoded;
+
+static decoded
+decode (uint16_t w, int len)
+{
+  int fd = w >> 12, fc = (w >> 8) & 0xf, fb = (w >> 4) & 0xf, fa = w & 0xf;
+  bool d_f = fd == 0xf, b_f = fb == 0xf, a_f = fa == 0xf;
+  bool alu = !d_f && fc < 0xc;
+  bool c0 = alu && fc == 0;
+  bool tiny_st = !d_f && fc == 0xc, tiny_ld = !d_f && fc == 0xd;
+  bool lsg = !d_f && (fc == 0xe || fc == 0xf) && fb >= 4 && !(fc == 0xe && a_f);
+  bool ld = lsg && (fb == 4 || fb == 5 || fb == 6 || fb == 7 || fb == 0xc || fb == 0xd);
+  bool st = lsg && (fb == 8 || fb == 9 || fb == 0xa || fb == 0xb);
+  bool ind = lsg && fb == 0xe && (fd == 2 || fd == 3 || fd == 4);
+  decoded d;
+
+  d.words = len / 2;
+  d.is_woi = c0 && (w & 0xfff) == 0 && fd == 9;
+  d.is_csr_wr = c0 && b_f && fa == 9;
+  d.is_mul = alu && fc == 9 && !(a_f && b_f);
+  d.is_mem = ld || st || tiny_ld || tiny_st || ind;
+  d.is_store = st || tiny_st;
+  d.is_sc = st && fb == 0xb;
+  d.msize = (tiny_ld || tiny_st || ind || (fb & 3) == 3) ? 2 : (fb & 3);
+  return d;
+}
+
+/* ---- addresses */
+
+/* TASK-mode translation (fetch.py, mem_unit.py): byte address bits 27..10
+   plus the base, bits 31..28 (wait states) and 9..0 unchanged.  */
+static uint32_t
+translate (uint32_t a, uint32_t base)
+{
+  return (a & 0xf00003ffu) | ((((a >> 10) + (base >> 10)) & 0x3ffff) << 10);
+}
+
+/* Non-DRAM: word-address bits 26..25 (byte 27..26) == nram_base (0).  */
+static bool
+is_nram (const struct espresso_timing *t, uint32_t wa)
+{
+  return t->map && ((wa >> 25) & 3) == 0;
+}
+
+static void
+reset (struct espresso_timing *t, const espresso_timing_insn *insn)
+{
+  memset (&t->r, 0, sizeof (t->r));
+  t->r.fetch_addr = insn->pc >> 1;
+  t->r.fetch_task = insn->task_mode;
+  t->r.cfg = 0x80;
+  t->redirected = true;
+  t->cycle = 0;
 }
 
 struct espresso_timing *
-espresso_timing_new (uint16_t (*read_insn_word) (void *ctx, uint32_t addr), void *ctx,
-                     bool espresso_memory_map)
+espresso_timing_new (bool espresso_memory_map, uint64_t (*wake_cycle) (void *ctx, uint64_t cycle), void *ctx)
 {
   struct espresso_timing *t = calloc (1, sizeof (*t));
-  if (t == NULL)
-    return NULL;
-  build_decode_table ();
-  t->read_word = read_insn_word;
+
+  t->map = espresso_memory_map;
+  t->wake_cycle = wake_cycle;
   t->ctx = ctx;
-  t->memory_map = espresso_memory_map;
-  reset (t, 0);
   return t;
 }
 
@@ -339,487 +177,239 @@ espresso_timing_free (struct espresso_timing *t)
   free (t);
 }
 
+/* One cycle: computes the next registers (t->n) from the current ones and
+   returns true if the instruction at the head retires in it.  */
 static bool
-is_ld_st (int unit)
+eval (struct espresso_timing *t)
 {
-  return unit == U_LD_ST || unit == U_BRANCH_IND;
-}
+  const regs *r = &t->r;
+  regs *n = &t->n;
+  const espresso_timing_insn *rec = &t->rec;
+  decoded d = decode (rec->insn, rec->len);
+  bool interrupt = rec->exc == ESPRESSO_TIMING_EXC_INTERRUPT;
+  /* a memory-unit exception on an instruction that has no access is raised at decode */
+  int exc_kind = rec->exc == ESPRESSO_TIMING_EXC_MEM && !d.is_mem ? ESPRESSO_TIMING_EXC_EXEC : rec->exc;
 
-/* Binds the instruction entering execute to the next record.  */
-static void
-bind (struct espresso_timing *t, token *tok)
-{
-  const espresso_timing_insn *r = &t->records[t->rec_head];
+  bool retire;
 
-  tok->bound = false;
-  memset (&tok->rec, 0, sizeof (tok->rec));
-  if (t->shadow || t->rec_count == 0)
-    return;   /* wrong path: flushed when the branch ahead of it resolves */
-  if (r->pc != tok->addr)
+  /* ---- execute: what the head does this cycle */
+  bool in_exec = r->ex == EX_EXEC, in_mem = r->ex == EX_MEM, in_mul = r->ex == EX_MUL;
+  bool start_ex = in_exec && r->count != 0 && !interrupt;
+  bool ready = start_ex && r->count >= d.words;
+  bool av_inst = (r->av & 1) || (d.words != 1 && (r->av & 2)) || (d.words == 3 && (r->av & 4));
+  bool av_exc = start_ex && ((r->av & 1) || (ready && av_inst));
+  bool exc_exec = (in_exec && interrupt && t->cycle >= rec->at_cycle) || av_exc
+                  || (ready && (exc_kind == ESPRESSO_TIMING_EXC_EXEC || exc_kind == ESPRESSO_TIMING_EXC_FETCH));
+  bool go = ready && !exc_exec;
+  bool to_mem = go && d.is_mem, to_mul = go && d.is_mul;
+  bool to_woi = go && d.is_woi, to_csrw = go && d.is_csr_wr;
+  bool single = go && !d.is_mem && !d.is_mul && !d.is_woi && !d.is_csr_wr;
+
+  /* memory unit */
+  bool mem_fault = in_mem && exc_kind == ESPRESSO_TIMING_EXC_MEM;
+  bool sc_fail = in_mem && d.is_sc && !rec->has_mem && !mem_fault;
+  int last_beat = d.msize == 2 ? 1 : 0;
+  bool data_valid = in_mem && !mem_fault && !sc_fail && r->mbeat <= last_beat;
+  uint32_t data_addr = ((r->maddr >> 1) + r->mbeat) & 0x7fffffff;
+  bool data_rnw = !d.is_store;
+  bool data_16 = d.msize != 0;
+  bool hold = in_mem;
+
+  /* ---- fetch */
+  uint32_t fetch_phys = r->fetch_task ? translate (r->fetch_addr << 1, t->pmem_base) >> 1 : r->fetch_addr;
+  bool fetch_av = r->fetch_task && ((r->fetch_addr >> 9) & 0x3ffff) > ((t->pmem_limit >> 10) & 0x3ffff);
+  int room = QUEUE_WORDS - r->count - r->inflight;
+  bool page_end = (r->fetch_addr & 0xff) == 0xff;
+  bool can_start = room >= MIN_BURST && !hold && !r->gap;
+  bool shortq = r->count + r->inflight < 4;
+  bool can_continue = room != 0 && (!hold || shortq);
+  bool fetch_valid = (r->bursting ? can_continue : can_start) && !fetch_av;
+  /* a violating fetch needs no bus: one AV word a cycle, after the words requested before it */
+  bool av_push = fetch_av && !r->bursting && room != 0 && r->inflight == 0;
+
+  /* ---- bus interface */
+  bool idle = r->bus == B_IDLE;
+  bool refresh_off = (r->cfg >> 8) & 1;
+  bool refresh_req = r->owed != 0 && !refresh_off;
+  enum owner owner = idle ? (refresh_req ? OWN_REFRESH : data_valid ? OWN_DATA : OWN_FETCH) : r->owner;
+  bool req_waiting = owner == OWN_FETCH ? fetch_valid : owner == OWN_DATA ? data_valid : true;
+  uint32_t req_addr = owner == OWN_FETCH ? fetch_phys : owner == OWN_DATA ? data_addr : 0;
+  bool is_refresh = owner == OWN_REFRESH;
+  bool req_nram = !is_refresh && is_nram (t, req_addr);
+  /* (the row-setup rule, row_gate, holds a cycle from idle only if its
+     request changes after Q3 of the cycle, which never happens at cycle level) */
+  bool req_valid = req_waiting;
+  bool accept_states = idle || r->bus == B_FIRST || r->bus == B_MIDDLE;
+  bool start = idle && req_valid;
+  bool accept = req_valid && accept_states && !is_refresh;
+  bool fetch_accept = accept && owner == OWN_FETCH;
+  bool data_accept = accept && owner == OWN_DATA;
+  bool waiting = r->ws != 0;              /* n_wait never asserted */
+  bool rnw = start ? (owner == OWN_DATA ? data_rnw : true) : r->rnw;
+  bool nr_16bit = start ? (req_nram && (owner == OWN_FETCH || data_16)) : r->nr_16bit;
+  enum bus_state next = r->bus;
+
+  *n = *r;
+  switch (r->bus)
     {
-      /* The model fetched something else than the functional simulator
-         executed (a branch to the next instruction, which the functional
-         simulator doesn't report as taken, an exception, self-modifying
-         code).  Time this instruction as a branch to the right place.  */
-      ++t->stats.resyncs;
-      tok->rec = *r;
-      tok->rec.taken = true;
-      tok->rec.next_pc = r->pc;
-      tok->bound = true;
-      t->shadow = true;
-      return;
-    }
-  tok->rec = *r;
-  tok->bound = true;
-  if (r->taken)
-    t->shadow = true;
-  t->rec_head = (t->rec_head + 1) % MAX_RECORDS;
-  --t->rec_count;
-  t->last_bound = true;
-  t->bound_cycle = t->cycle;
-}
-
-static void
-cycle (struct espresso_timing *t)
-{
-  /* ---- Inputs: registered outputs of all stages ---- */
-  bool do_branch_r = t->do_branch_r;
-
-  /* InstBuffer request.  */
-  uint32_t target_w = t->target_r >> 1;
-  bool oopb = do_branch_r && ((t->ib_addr & 0x7fffffff) >> PAGE_BITS) != ((target_w & 0x7fffffff) >> PAGE_BITS);
-  bool fetch_req_valid = t->ib_request && !t->ib_page_limit && !oopb;
-  uint32_t fetch_req_addr = t->ib_addr;
-
-  /* Execute stage 1 output (registered) towards the memory unit.  */
-  bool stage_1_valid = t->s1_buf;
-  const token *s1 = &t->s1_tok;
-  bool s1_is_ld_st = is_ld_st (s1->d.unit);
-  bool mem_in_valid = stage_1_valid && s1_is_ld_st;   /* block_mem is 0: no AV or misalignment */
-  bool mem_in_is_csr = s1->d.ldst == L_CSR_LOAD || s1->d.ldst == L_CSR_STORE;
-  bool mem_in_rnw = s1->d.ldst == L_LOAD || s1->d.ldst == L_CSR_LOAD;
-  bool mem_in_len32 = s1->d.mem_len == M_32;
-  uint32_t mem_in_addr = s1->rec.has_mem ? s1->rec.mem_addr : 0x08000000;
-
-  /* MemoryStage request valid.  */
-  bool csr_select = mem_in_is_csr;
-  bool mem_req_valid = ((mem_in_valid && !csr_select) || t->mu_active) && !t->mu_gap;
-
-  /* ---- BusIf: arbitration and ready ---- */
-  int arb_comb = t->bs_refresh_req ? PORT_REFRESH : mem_req_valid ? PORT_MEM : PORT_FETCH;
-  bool bs_idle = t->bs_state == BS_IDLE;
-  int arb = bs_idle ? arb_comb : t->bs_arb_r;
-  bool req_ready = bs_idle || t->bs_state == BS_FIRST || t->bs_state == BS_MIDDLE;
-  bool bus_mem_ready = req_ready && arb == PORT_MEM;
-  bool bus_fetch_ready = req_ready && arb == PORT_FETCH;
-  bool bus_mem_rsp_valid = t->bs_mem_pipe[1];
-  bool bus_fetch_rsp_valid = t->bs_fetch_pipe[1];
-
-  /* ---- MemoryStage ---- */
-  bool mu_in_ready = (bus_mem_ready && !t->mu_active && !t->mu_gap)
-                     || (csr_select && mem_in_valid && !t->mu_csr_active);
-  bool mu_input_advance = mu_in_ready && mem_in_valid;
-  bool mu_bus_req_advance = bus_mem_ready && mem_req_valid;
-  bool mu_is_csr = mu_input_advance ? csr_select : t->mu_is_csr_r;
-  bool mu_pwrite = mu_input_advance ? !mem_in_rnw : t->mu_pwrite_r;
-  bool mu_out_valid = (bus_mem_rsp_valid && !t->mu_pending) || (t->mu_csr_pen && !mu_pwrite);
-  bool mu_rnw = mu_input_advance ? mem_in_rnw : t->mu_rnw_r;
-  uint32_t mem_first_addr = (mem_in_addr >> 1) & 0x7fffffff;
-  uint32_t mem_req_addr = mu_input_advance ? mem_first_addr : t->mu_next_addr;
-  int mem_byte_en_in = s1->d.mem_len != M_8 ? 3 : ((mem_in_addr & 1) ? 2 : 1);
-  int mem_byte_en = mu_input_advance ? mem_byte_en_in : t->mu_byte_en_r;
-  bool mu_next_active = (mem_in_len32 && !mu_is_csr && mu_input_advance) ? true
-                        : (mu_bus_req_advance ? false : t->mu_active);
-
-  /* ---- BusIf: request and next state ---- */
-  bool req_valid = arb == PORT_FETCH ? fetch_req_valid : arb == PORT_MEM ? mem_req_valid : true;
-  uint32_t req_addr = arb == PORT_FETCH ? fetch_req_addr : mem_req_addr;
-  bool req_rnw = arb == PORT_FETCH ? true : arb == PORT_MEM ? mu_rnw : true;
-  int req_byte_en = arb == PORT_FETCH ? 3 : mem_byte_en;
-  bool start = bs_idle && req_valid;
-  bool is_nram = t->memory_map && ((req_addr >> 25) & 3) == 0;
-  bool req_mem_or_fetch = arb == PORT_MEM || arb == PORT_FETCH;
-  bool req_dram = !is_nram && req_mem_or_fetch;
-  bool req_nram = is_nram && req_mem_or_fetch;
-  bool req_rfsh = arb == PORT_REFRESH;
-  int req_ws = ((req_addr >> 27) - 1) & 0xf;
-  bool waiting = t->bs_ws != 0;
-  bool read_active = (t->bs_state == BS_FIRST || t->bs_state == BS_MIDDLE
-                      || (t->bs_state == BS_ND_WAIT && !waiting && !t->bs_two)
-                      || (t->bs_state == BS_ND_DUAL_WAIT && !waiting)) && t->bs_rnw;
-  bool fetch_req_advance = fetch_req_valid && bus_fetch_ready;
-
-  int bs_next = t->bs_state;
-  int ws_dec = t->bs_state == BS_ND_WAIT || t->bs_state == BS_ND_DUAL_WAIT;
-  int ws_next;
-  bool refresh_tc, refresh_rsp;
-
-  switch (t->bs_state)
-    {
-    case BS_IDLE:
-      if (req_valid && req_nram) bs_next = BS_ND_FIRST;
-      else if (req_valid && req_dram) bs_next = BS_FIRST;
-      else if (req_valid && req_rfsh) bs_next = BS_REFRESH;
+    case B_IDLE:
+      if (req_valid)
+        next = is_refresh ? B_REFRESH : req_nram ? B_NR_FIRST : B_FIRST;
       break;
-    case BS_FIRST: bs_next = req_valid ? BS_MIDDLE : BS_PRECHARGE; break;
-    case BS_MIDDLE: bs_next = req_valid ? BS_MIDDLE : BS_PRECHARGE; break;
-    case BS_PRECHARGE: bs_next = BS_IDLE; break;
-    case BS_ND_FIRST: bs_next = BS_ND_WAIT; break;
-    case BS_ND_WAIT: bs_next = waiting ? BS_ND_WAIT : (t->bs_two ? BS_ND_DUAL : BS_ND_LAST); break;
-    case BS_ND_DUAL: bs_next = BS_ND_DUAL_FIRST; break;
-    case BS_ND_DUAL_FIRST: bs_next = BS_ND_DUAL_WAIT; break;
-    case BS_ND_DUAL_WAIT: bs_next = waiting ? BS_ND_DUAL_WAIT : BS_ND_LAST; break;
-    case BS_ND_LAST: bs_next = BS_IDLE; break;
-    case BS_REFRESH: bs_next = BS_IDLE; break;
+    case B_FIRST:
+    case B_MIDDLE:
+      next = req_valid ? B_MIDDLE : B_PRECHARGE;
+      break;
+    case B_PRECHARGE: next = B_IDLE; break;
+    case B_NR_FIRST: next = B_NR_WAIT; break;
+    case B_NR_WAIT:
+      if (!waiting)
+        next = r->nr_16bit ? B_NR_DUAL : B_NR_LAST;
+      break;
+    case B_NR_DUAL: next = B_NR_DUAL_FIRST; break;
+    case B_NR_DUAL_FIRST: next = B_NR_DUAL_WAIT; break;
+    case B_NR_DUAL_WAIT:
+      if (!waiting)
+        next = B_NR_LAST;
+      break;
+    case B_NR_LAST: next = B_IDLE; break;
+    case B_REFRESH: next = B_IDLE; break;
     }
-  ws_next = start ? req_ws
-            : (t->bs_ws == 0 ? (t->bs_state == BS_ND_DUAL ? t->bs_ws_store : 0) : t->bs_ws - ws_dec);
-  refresh_tc = t->bs_refresh_counter == 0;
-  refresh_rsp = t->bs_state == BS_REFRESH;
-
-  /* ---- ExecuteStage, stage 2 ---- */
-  {
-  const token *s2 = &t->s2_tok;
-  bool s2_is_ld_st = is_ld_st (t->s2_unit);
-  bool s2_is_load = t->s2_ldst == L_LOAD || t->s2_ldst == L_CSR_LOAD;
-  bool out_ready2 = (s2_is_ld_st && s2_is_load) ? mu_out_valid : true;
-  bool fsm2_in_ready = !t->s2_buf || out_ready2;
-  bool stage_2_ready = s1_is_ld_st ? mu_in_ready : fsm2_in_ready;
-  bool stage_2_valid = (s2_is_ld_st ? (mu_out_valid || (t->s2_rrv && t->s2_ldst == L_STORE)) : t->s2_buf)
-                       && !t->s2_was_branch;
-  bool stage_2_reg_en = stage_1_valid && stage_2_ready && !do_branch_r;
-  bool decided_is_s2 = t->s2_unit == U_BRANCH_IND;
-  bool sideband_strobe = decided_is_s2 ? mu_out_valid : (s1->d.unit != U_BRANCH_IND && stage_2_reg_en);
-  const token *decided = decided_is_s2 ? s2 : s1;
-  bool do_branch = sideband_strobe && decided->rec.taken;
-  uint32_t branch_target = decided->rec.next_pc;
-
-  /* Write-back towards the register file (ResultExtendStage is combinational).  */
-  bool wb_valid = stage_2_valid && t->s2_rrv && (t->reg_en2_d || (mu_out_valid && s2_is_ld_st));
-  int8_t wb_addr = t->s2_res;
-
-  /* ---- RegFile response side ---- */
-  bool rf_rsp_valid = !t->rf_wfw_d && t->rf_out_buf_full;
-  const token *dt = &t->dec_tok;
-
-  /* ---- ExecuteStage, stage 1 ---- */
-  bool exec_in_valid = rf_rsp_valid;
-  /* indirect_branch_lockout: the next instruction stays out of stage 1 until
-     an indirect branch ahead of it is decided.  */
-  bool ind_lockout = (t->s1_buf && s1->d.unit == U_BRANCH_IND) || t->s2_unit == U_BRANCH_IND;
-  bool fsm1_in_valid = !t->lockout && !ind_lockout && !t->s1_was_branch && !do_branch && exec_in_valid;
-  bool fsm1_in_ready = !t->s1_buf || stage_2_ready;
-  bool exec_in_ready = !t->lockout && !ind_lockout && !t->s1_was_branch && fsm1_in_ready;
-  bool stage_1_reg_en = !t->lockout && !ind_lockout && !t->s1_was_branch && fsm1_in_valid && fsm1_in_ready;
-
-  /* ---- RegFile ---- */
-  bool rf_rsp_ready = exec_in_ready;
-  bool rf_req_ready = !t->rf_wfw_d && (rf_rsp_ready || !t->rf_out_buf_full);
-
-  /* Decode stage request (from the assembled instruction).  */
-  bool as_terminal = t->as_state == AS_HAVE_ALL;
-  bool dec_in_valid = as_terminal && !do_branch_r;
-  const token *at = &t->as_tok;
-  bool rf_req_valid = dec_in_valid && !do_branch_r;
-  bool req_r1v = at->d.rd1 >= 0 && !do_branch_r;
-  bool req_r2v = at->d.rd2 >= 0 && !do_branch_r;
-  bool req_rsvv = at->d.res >= 0 && !do_branch_r;
-  int8_t req_r1a = at->d.rd1 >= 0 ? at->d.rd1 : 0;
-  int8_t req_r2a = at->d.rd2 >= 0 ? at->d.rd2 : 0;
-  int8_t req_rsva = at->d.res >= 0 ? at->d.res : 0;
-
-  bool rf_req_advance = rf_req_ready && rf_req_valid;
-  bool rf_rsp_advance = rf_rsp_ready && rf_rsp_valid;
-  bool outstanding_req = rf_req_advance || (!rf_rsp_advance && t->rf_outstanding_r);
-  bool r1v = rf_req_advance ? req_r1v : t->rf_r1v_r;
-  bool r2v = rf_req_advance ? req_r2v : t->rf_r2v_r;
-  bool rsvv = rf_req_advance ? req_rsvv : t->rf_rsvv_r;
-  int8_t r1a = rf_req_advance ? req_r1a : t->rf_r1a_r;
-  int8_t r2a = rf_req_advance ? req_r2a : t->rf_r2a_r;
-  int8_t rsva = rf_req_advance ? req_rsva : t->rf_rsva_r;
-  bool rsv_registered = !rf_req_advance && t->rf_rsv_registered_r;
-#define RSV_BIT(a) ((t->rf_board >> (a)) & 1)
-#define WAIT(v, a) (outstanding_req && (v) && RSV_BIT (a) && !(wb_addr == (a) && wb_valid))
-  bool wait_r1 = WAIT (r1v, r1a) && (r1a != rsva || !rsv_registered);
-  bool wait_r2 = WAIT (r2v, r2a) && (r2a != rsva || !rsv_registered);
-  bool wait_rsv_raw = WAIT (rsvv, rsva);
-  bool wait_rsv = wait_rsv_raw && !rsv_registered;
-#undef WAIT
-#undef RSV_BIT
-  bool wait_some = wait_r1 || wait_r2 || wait_rsv;
-  bool wfw_cond = rf_req_advance || wb_valid;
-  bool wait_for_write = wfw_cond ? wait_some : t->rf_wfw_r;
-  bool rsv_set_valid = rsvv && !wait_for_write && outstanding_req;
-  bool rsv_clr_valid = wb_valid && (!wait_rsv || rsva != wb_addr);
-
-  /* ---- Decode ---- */
-  bool register_outputs = rf_req_ready && rf_req_valid;
-  bool break_burst = register_outputs && at->d.unit == U_LD_ST;
-
-  /* ---- InstAssemble and InstQueue ---- */
-  bool q_valid = t->q_count > 0;
-  bool q_full = t->q_count == QUEUE_LEN;
-  bool decode_ready = rf_req_ready;
-  bool fetch_ready = !as_terminal || decode_ready || do_branch_r;
-  bool fsm_advance = (!as_terminal && q_valid && fetch_ready) || (as_terminal && decode_ready);
-  bool q_pop = q_valid && fetch_ready;
-  uint32_t q_word_addr = q_valid ? t->q_addr[t->q_head] : 0;
-
-  /* ---- InstBuffer ---- */
-  bool ib_adv_rsp = bus_fetch_rsp_valid;
-  int next_outstanding = t->ib_outstanding + (fetch_req_advance ? 1 : 0) - (ib_adv_rsp ? 1 : 0);
-  /* No new burst in the cycle a load/store passes decode (break_burst),
-     nor while one is on its way to the memory unit (fetch_hold).  */
-  bool start_new_request = ((t->q_free > FETCH_THRESHOLD + next_outstanding) || t->ib_oopb_d)
-                           && !break_burst && t->mem_pending == 0;
-  bool q_push_valid = ib_adv_rsp && t->ib_drop == 0 && !do_branch_r;
-  bool q_push = q_push_valid && !q_full;
-
-  /* ---- Statistics for this cycle ---- */
-  ++t->stats.cycles;
-  if (fetch_req_advance)
-    ++t->stats.fetch_beats;
-  if (ib_adv_rsp && !q_push)
-    ++t->stats.fetch_dropped;
-  if (mu_bus_req_advance)
-    ++t->stats.mem_beats;
-  if (refresh_rsp)
-    ++t->stats.refresh;
-  if (stage_1_reg_en)
-    ++t->stats.insns;
-  else if (t->refill || do_branch || do_branch_r)
-    ++t->stats.stall_branch;
-  else if (t->lockout)
-    ++t->stats.stall_mult;
-  else if (exec_in_valid || (t->s1_buf && !stage_2_ready))
-    ++t->stats.stall_mem;
-  else if (t->rf_wfw_d)
-    ++t->stats.stall_dep;
-  else
-    ++t->stats.stall_fetch;
-
-  /* ======== Clock edge: commit next values ======== */
-  {
-  /* Records: the instruction entering execute (into stage 1 below).  */
-  if (stage_1_reg_en)
-    bind (t, &t->dec_tok);
-
-  /* Pipeline.  A branch or exception flushes the pending loads/stores.  */
-  if (do_branch_r)
-    t->mem_pending = 0;
-  else
-    {
-      bool ldst_issued = mu_input_advance && s1->d.unit == U_LD_ST;
-      if (break_burst && !ldst_issued)
-        t->mem_pending = (t->mem_pending + 1) & 3;
-      else if (ldst_issued && !break_burst && t->mem_pending != 0)
-        t->mem_pending--;
-    }
-  t->do_branch_r = do_branch;
-  if (do_branch)
-    t->target_r = branch_target;
-  if (do_branch)
-    {
-      t->refill = true;
-      t->shadow = false;
-    }
-  else if (stage_1_reg_en)
-    t->refill = false;
-
-  /* BusIf.  */
-  t->bs_arb_r = arb;
+  n->bus = next;
+  if (idle)
+    n->owner = owner;
+  n->rnw = rnw;
   if (start)
     {
-      t->bs_rnw = req_rnw;
-      t->bs_ws_store = req_ws;
-      t->bs_two = req_byte_en == 3 && req_nram;
+      n->nr_16bit = nr_16bit;
+      n->ws_store = (((req_addr >> 27) & 0xf) - 1) & 0xf;
     }
-  t->bs_ws = ws_next;
-  t->bs_mem_pipe[1] = t->bs_mem_pipe[0];
-  t->bs_mem_pipe[0] = read_active && arb == PORT_MEM;
-  t->bs_fetch_pipe[1] = t->bs_fetch_pipe[0];
-  t->bs_fetch_pipe[0] = read_active && arb == PORT_FETCH;
-  t->bs_state = bs_next;
   {
-    bool req = t->bs_refresh_req;
-    t->bs_refresh_req = (refresh_tc) ? true : (refresh_rsp ? false : req);
-    t->bs_refresh_counter = refresh_tc ? REFRESH_DIVIDER : (req ? t->bs_refresh_counter : t->bs_refresh_counter - 1);
-  }
-
-  /* MemoryStage.  */
-  {
-    bool next_pending = (mem_in_len32 && !mu_is_csr && mu_input_advance && mem_in_rnw) ? true
-                        : (bus_mem_rsp_valid ? false : t->mu_pending);
-    bool next_gap = (!mem_in_len32 && !mu_is_csr && mu_input_advance) || (t->mu_active && !mu_next_active);
-    bool next_is_csr = mu_input_advance ? csr_select : (mu_out_valid ? false : t->mu_is_csr_r);
-    bool next_csr_pen = mu_input_advance ? mu_is_csr : false;
-    bool psel = (mu_input_advance && mu_is_csr) || t->mu_csr_pen;
-    if (mu_input_advance)
-      {
-        t->mu_rnw_r = mem_in_rnw;
-        t->mu_pwrite_r = !mem_in_rnw;
-        t->mu_byte_en_r = mem_byte_en_in;
-        t->mu_next_addr = mem_first_addr | 1;
-      }
-    t->mu_active = mu_next_active;
-    t->mu_pending = next_pending;
-    t->mu_gap = next_gap;
-    t->mu_is_csr_r = next_is_csr;
-    t->mu_csr_pen = next_csr_pen;
-    t->mu_csr_active = psel;
-  }
-
-  /* ExecuteStage.  */
-  {
-    bool fsm2_in_valid = stage_1_valid;
-    bool s2_buf_next = (fsm2_in_valid && fsm2_in_ready) ? true : ((out_ready2 && t->s2_buf) ? false : t->s2_buf);
-    bool s1_buf_next = do_branch ? false
-                       : ((fsm1_in_valid && fsm1_in_ready) ? true : ((stage_2_ready && t->s1_buf) ? false : t->s1_buf));
-    /* An indirect branch leaves stage 2 once decided (its load returned).  */
-    int s2_unit_next = do_branch ? U_INVALID
-                       : (stage_2_reg_en ? s1->d.unit
-                          : ((t->s2_unit == U_BRANCH_IND && mu_out_valid) ? U_INVALID : t->s2_unit));
-    if (stage_2_reg_en)
-      {
-        t->s2_rrv = s1->d.res >= 0;
-        t->s2_res = s1->d.res;
-        t->s2_ldst = s1->d.ldst;
-        t->s2_tok = *s1;
-      }
-    t->s2_unit = s2_unit_next;
-    t->s2_buf = s2_buf_next;
-    t->reg_en2_d = stage_2_reg_en;
-    t->lockout = exec_in_ready && exec_in_valid && dt->d.unit == U_MULT;
-    t->s2_was_branch = t->s1_was_branch;
-    t->s1_was_branch = do_branch;
-    if (stage_1_reg_en)
-      t->s1_tok = t->dec_tok;
-    t->s1_buf = s1_buf_next;
-  }
-
-  /* RegFile.  */
-  {
-    bool rr_cond = rsv_set_valid && !rsv_registered;
-    uint16_t board = t->rf_board;
-
-    t->rf_rsv_registered_r = rr_cond ? !wait_rsv_raw : (rf_req_advance ? false : rsv_registered);
-    t->rf_outstanding_r = rf_req_advance ? true : (rf_rsp_advance ? false : outstanding_req);
-    if (rf_req_advance)
-      {
-        t->rf_r1a_r = req_r1a;
-        t->rf_r2a_r = req_r2a;
-        t->rf_rsva_r = req_rsva;
-      }
-    t->rf_r1v_r = do_branch_r ? false : r1v;
-    t->rf_r2v_r = do_branch_r ? false : r2v;
-    t->rf_rsvv_r = do_branch_r ? false : rsvv;
-    if (do_branch_r)
-      board = 0;
+    bool waiting_state = r->bus == B_NR_WAIT || r->bus == B_NR_DUAL_WAIT;
+    if (start)
+      n->ws = (((req_addr >> 27) & 0xf) - 1) & 0xf;
+    else if (r->ws != 0)
+      n->ws = r->ws - waiting_state;
     else
-      {
-        if (rsv_clr_valid && wb_addr >= 0)
-          board &= ~(1u << wb_addr);
-        if (rsv_set_valid)
-          board |= 1u << rsva;
-      }
-    t->rf_board = board;
-    t->rf_wfw_r = do_branch_r ? false : (wfw_cond ? wait_some : wait_for_write);
-    t->rf_wfw_d = do_branch_r ? false : wait_for_write;
-    t->rf_out_buf_full = do_branch_r ? false
-                         : (rf_req_advance ? true : (rf_rsp_advance ? false : t->rf_out_buf_full));
+      n->ws = r->bus == B_NR_DUAL ? r->ws_store : 0;
   }
-
-  /* Decode output registers.  */
-  if (register_outputs)
-    t->dec_tok = *at;
-
-  /* InstAssemble.  */
-  if (do_branch_r)
-    t->as_state = AS_HAVE_0;
-  else if (fsm_advance)
-    {
-      bool take_word = !as_terminal || q_valid;
-      if (as_terminal && !q_valid)
-        t->as_state = AS_HAVE_0;
-      else if (take_word)
-        {
-          if (t->as_state == AS_HAVE_0 || t->as_state == AS_HAVE_ALL)
-            {
-              uint16_t w = t->read_word (t->ctx, q_word_addr << 1);
-              token *tok = &t->as_tok;
-              tok->addr = q_word_addr << 1;
-              tok->word = w;
-              tok->words = inst_words (w);
-              tok->d = decode_table[w];
-              tok->bound = false;
-              t->as_need = tok->words - 1;
-            }
-          else
-            --t->as_need;
-          t->as_state = t->as_need == 0 ? AS_HAVE_ALL : (t->as_need == 1 ? AS_NEED_1 : AS_NEED_2);
-        }
-    }
-
-  /* InstQueue.  */
-  if (do_branch_r)
-    {
-      t->q_count = 0;
-      t->q_head = 0;
-      t->q_free = QUEUE_LEN;
-    }
-  else
-    {
-      if (q_pop)
-        {
-          t->q_head = (t->q_head + 1) % QUEUE_LEN;
-          --t->q_count;
-        }
-      if (q_push)
-        {
-          t->q_addr[(t->q_head + t->q_count) % QUEUE_LEN] = t->ib_out_count > 0 ? t->ib_out_addr[0] : 0;
-          ++t->q_count;
-        }
-      t->q_free = t->q_free + (q_pop ? 1 : 0) - (q_push ? 1 : 0);
-    }
-
-  /* InstBuffer.  */
   {
-    int req_len = t->ib_req_len;
-    int req_len_next;
-    bool page_limit_next = t->ib_request ? ((t->ib_addr & ((1u << PAGE_BITS) - 1)) == (1u << PAGE_BITS) - 1) : false;
-    bool state_next = t->ib_request;
-
-    if (ib_adv_rsp && t->ib_out_count > 0)
+    bool read_beat = (r->bus == B_FIRST || r->bus == B_MIDDLE
+                      || (r->bus == B_NR_WAIT && !waiting && !r->nr_16bit)
+                      || (r->bus == B_NR_DUAL_WAIT && !waiting)) && r->rnw;
+    n->fetch_rsp = read_beat && r->owner == OWN_FETCH;
+    n->data_rsp = read_beat && r->owner == OWN_DATA;
+  }
+  /* refresh generator */
+  {
+    bool tick = r->rtimer == 0;
+    bool done = r->bus == B_REFRESH;
+    n->rtimer = tick ? (int)((r->cfg - 1) & 0xff) : r->rtimer - 1;
+    n->owed = refresh_off ? 0 : r->owed + (tick && r->owed != 3) - done;
+    if (done)
       {
-        memmove (&t->ib_out_addr[0], &t->ib_out_addr[1], (t->ib_out_count - 1) * sizeof (uint32_t));
-        --t->ib_out_count;
+        n->rrow = (r->rrow + 1) & 0x7ff;
+        ++t->stats.refresh;
       }
-    if (fetch_req_advance && t->ib_out_count < MAX_OUTSTANDING)
-      t->ib_out_addr[t->ib_out_count++] = fetch_req_addr;
-    if (start_new_request)
-      req_len_next = do_branch_r ? FETCH_THRESHOLD : (t->q_free >= FETCH_THRESHOLD ? FETCH_THRESHOLD : t->q_free);
-    else if (break_burst)
-      req_len_next = 0;
-    else if (fetch_req_advance)
-      req_len_next = req_len > 0 ? req_len - 1 : 0;
-    else
-      req_len_next = req_len;
-    if (!t->ib_request && start_new_request)
-      state_next = true;
-    else if (t->ib_request && (t->ib_page_limit || req_len == 0))
-      state_next = false;
-    t->ib_drop = do_branch_r ? next_outstanding : (t->ib_drop == 0 ? 0 : t->ib_drop - (ib_adv_rsp ? 1 : 0));
-    t->ib_addr = do_branch_r ? target_w : (t->ib_addr + (fetch_req_advance ? 1 : 0)) & 0x7fffffff;
-    t->ib_outstanding = next_outstanding;
-    t->ib_req_len = req_len_next;
-    t->ib_page_limit = page_limit_next;
-    t->ib_request = state_next;
-    t->ib_oopb_d = oopb;
   }
 
+  {
+    /* ---- execute: completion */
+    bool store_done = in_mem && d.is_store && data_accept && r->mbeat == last_beat;
+    bool load_done = in_mem && !d.is_store && r->data_rsp && r->mrsp == last_beat;
+    bool mul_done = in_mul && r->mul_cnt == MUL_STEPS - 1;
+    bool woi_done = r->ex == EX_WOI && t->cycle >= r->woi_wake;
+    bool done = single || (in_mem && (store_done || load_done || sc_fail)) || mul_done || woi_done
+                || r->ex == EX_CSRW;
+    bool exc = exc_exec || mem_fault;
+    bool redirect = (done || exc) && rec->taken;
+    int pop = done && !exc ? d.words : 0;
+
+    retire = done || exc;
+    t->left_decode = go || exc_exec;
+
+    switch (r->ex)
+      {
+      case EX_EXEC:
+        n->ex = to_mem ? EX_MEM : to_mul ? EX_MUL : to_woi ? EX_WOI : to_csrw ? EX_CSRW : EX_EXEC;
+        break;
+      case EX_MEM:
+        if (mem_fault || sc_fail || store_done || load_done)
+          n->ex = EX_EXEC;
+        break;
+      case EX_MUL:
+        if (mul_done)
+          n->ex = EX_EXEC;
+        break;
+      case EX_WOI:
+        if (woi_done)
+          n->ex = EX_EXEC;
+        break;
+      default:
+        n->ex = EX_EXEC;
+        break;
+      }
+    if (to_woi)
+      n->woi_wake = t->wake_cycle (t->ctx, t->cycle + 1);
+    if (to_mem)
+      n->maddr = rec->task_mode ? translate (rec->mem_addr, rec->dmem_base) : rec->mem_addr;
+    n->mbeat = to_mem ? 0 : in_mem ? r->mbeat + data_accept : 0;
+    n->mrsp = to_mem ? 0 : (in_mem && r->data_rsp) ? 1 : r->mrsp;
+    n->mul_cnt = in_mul ? r->mul_cnt + 1 : 0;
+
+    /* ---- fetch: next state (a redirect's target is applied at the edge) */
+    {
+      bool push = ((r->fetch_rsp && r->drop == 0) || av_push) && !redirect;
+      bool next_bursting = !redirect && fetch_accept && !page_end;
+      n->fetch_addr = fetch_accept || av_push ? (r->fetch_addr + 1) & 0x7fffffff : r->fetch_addr;
+      n->inflight = r->inflight + fetch_accept - r->fetch_rsp;
+      n->drop = redirect ? n->inflight : (r->fetch_rsp && r->drop != 0) ? r->drop - 1 : r->drop;
+      n->bursting = next_bursting;
+      n->gap = (r->bursting || fetch_accept) && !next_bursting;
+      n->count = redirect ? 0 : r->count + push - pop;
+      n->av = redirect ? 0 : (r->av >> pop) | ((uint32_t)(push && av_push) << (r->count - pop));
+      t->stats.fetch_beats += fetch_accept;
+      t->stats.fetch_dropped += r->fetch_rsp && (r->drop != 0 || redirect);
+      if (redirect)
+        t->stats.fetch_dropped += r->count;
+    }
+    t->stats.mem_beats += data_accept;
+
+    /* ---- where this cycle went */
+    if (retire)
+      ++t->stats.insns;
+    else if (in_mem || to_mem)
+      ++t->stats.stall_mem;
+    else if (in_mul || to_mul)
+      ++t->stats.stall_mult;
+    else if (r->ex == EX_WOI)
+      ++t->stats.stall_woi;
+    else if (go)
+      ++t->stats.stall_other;
+    else if (t->redirected)
+      ++t->stats.stall_branch;
+    else
+      ++t->stats.stall_fetch;
+  }
+  return retire;
+}
+
+/* The clock edge: the next registers become the current ones.  */
+static void
+edge (struct espresso_timing *t, bool retired)
+{
+  if (retired)
+    {
+      if (t->rec.taken)
+        {
+          t->n.fetch_addr = t->rec.next_pc >> 1;
+          t->n.fetch_task = t->rec.next_task_mode;
+        }
+      t->redirected = t->rec.taken;
+      t->n.cfg = t->rec.bus_cfg & 0x1fff;
+    }
+  t->r = t->n;
   ++t->cycle;
-  }
-  }
 }
 
 uint64_t
@@ -827,41 +417,75 @@ espresso_timing_step (struct espresso_timing *t, const espresso_timing_insn *ins
 {
   if (!t->started)
     {
-      reset (t, insn->pc);
+      reset (t, insn);
       t->started = true;
     }
-  if (t->rec_count == MAX_RECORDS)
+  if (t->pending)
     {
-      /* Can't happen: every call binds its record before returning.  */
-      t->rec_head = (t->rec_head + 1) % MAX_RECORDS;
-      --t->rec_count;
+      edge (t, true);
+      t->pending = false;
     }
-  t->records[(t->rec_head + t->rec_count) % MAX_RECORDS] = *insn;
-  ++t->rec_count;
-  t->last_bound = false;
-  /* Run until this record entered execute.  A model that lost the
-     instruction stream completely gives up after a while.  */
-  for (int guard = 0; !t->last_bound && guard < 100000; ++guard)
-    cycle (t);
-  if (!t->last_bound)
+  t->rec = *insn;
+  t->pmem_base = insn->pmem_base;
+  t->pmem_limit = insn->pmem_limit;
+  for (int guard = 0; guard < 100000; ++guard)
     {
-      ++t->stats.resyncs;
-      t->rec_count = 0;
-      t->do_branch_r = true;
-      t->target_r = insn->next_pc;
+      if (eval (t))
+        {
+          t->pending = true;
+          t->stats.cycles = t->cycle + 1;
+          return t->cycle;
+        }
+      edge (t, false);
     }
-  return t->bound_cycle;
+  /* Can't happen: every instruction retires.  Restart the stream.  */
+  ++t->stats.resyncs;
+  t->r.ex = EX_EXEC;
+  t->n = t->r;
+  t->pending = true;
+  t->rec.taken = true;
+  return t->cycle;
+}
+
+uint64_t
+espresso_timing_decode_cycle (struct espresso_timing *t, uint16_t insn)
+{
+  struct espresso_timing c = *t;
+  int len = 2;
+
+  if (!c.started)
+    return 0;
+  if (c.pending)
+    edge (&c, true);
+  c.pending = false;
+  /* (the length as brew_insn_len: a word that needs field E, decode.py) */
+  {
+    int fd = insn >> 12, fc = (insn >> 8) & 0xf, fb = (insn >> 4) & 0xf, fa = insn & 0xf;
+    bool d_f = fd == 0xf, c_f = fc == 0xf, b_f = fb == 0xf, a_f = fa == 0xf;
+    bool needs_e = d_f || (c_f && (!b_f || a_f)) || (fc == 0xe && a_f) || (fc < 0xc && (b_f || a_f));
+    len = !needs_e ? 2 : (!d_f && a_f) ? 4 : 6;
+  }
+  memset (&c.rec, 0, sizeof (c.rec));
+  c.rec.insn = insn;
+  c.rec.len = len;
+  for (int guard = 0; guard < 100000; ++guard)
+    {
+      eval (&c);
+      if (c.left_decode)
+        return c.cycle;
+      edge (&c, false);
+    }
+  return c.cycle;
 }
 
 void
-espresso_timing_set_next_pc (struct espresso_timing *t, uint32_t pc, uint32_t next_pc)
+espresso_timing_set_next_pc (struct espresso_timing *t, uint32_t pc, uint32_t next_pc, bool next_task_mode)
 {
-  /* The instruction just bound is the one in stage 1.  */
-  if (t->s1_tok.bound && t->s1_tok.rec.pc == pc)
+  if (t->pending && t->rec.pc == pc)
     {
-      t->s1_tok.rec.next_pc = next_pc;
-      t->s1_tok.rec.taken = true;
-      t->shadow = true;
+      t->rec.next_pc = next_pc;
+      t->rec.next_task_mode = next_task_mode;
+      t->rec.taken = true;
     }
 }
 

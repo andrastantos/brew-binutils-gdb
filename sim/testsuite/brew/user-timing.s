@@ -1,14 +1,15 @@
 # --timing=espresso with --profile-model on the flat model, where all memory
-# is DRAM - a loop of 3 iterations with a dependent add, a load used by the
-# next instruction, a multiply and a taken branch back. The cycle counts are
-# the model's (os-timing.s checks the model against the RTL).
+# is DRAM - a loop of 3 iterations with dependent adds, a load used by the
+# next instruction, a multiply (8 steps) and a taken branch back. The cycle
+# counts are the model's (os-timing.s checks the model against the RTL).
 # mach: brew
 # sim: -v --timing=espresso --profile-model
-# output: *pass\n*Cycles stalled due to branches: * 26\n*Cycles stalled due to loads: * 6\n
-# output: *Total cycles (*approximate*): * 120\n*Espresso Timing (--timing=espresso)\n
-# output: *Total cycles: * 120\n*Instructions entering execute: * 30\n
-# output: *Refill after a taken branch: * 26 *Waiting for a register: * 33 *
-# output: Waiting for memory or the bus: * 6 *Multiply lockout: * 3 *
+# output: *pass\n*Cycles stalled due to branches: * 18\n*Cycles stalled due to loads: * 20\n
+# output: *Total cycles (*approximate*): * 101\n*Espresso Timing (--timing=espresso)\n
+# output: *Total cycles: * 101\n*Instructions retired: * 30\n
+# output: *An instruction retired: * 30 *Refill after a redirect: * 18 *
+# output: Waiting for instruction words: * 9 *Loads, stores, indirect jumps: * 20 *
+# output: Multiply steps: * 24 *
 
 .text
     .global _start

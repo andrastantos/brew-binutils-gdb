@@ -1,8 +1,9 @@
 # On the Espresso model the core implements only the type-less subset, so popcnt
-# raises exc_unknown_inst (0x30). In SCHEDULER mode an exception restarts
-# execution at address 0 with the cause in csr_ecause (0 after a reset).
+# raises exc_unknown_inst (0x30). With --scheduler-exceptions=reset an
+# exception in SCHEDULER mode restarts execution at address 0, as on the
+# hardware, with the cause in csr_ecause (0 after a reset).
 # mach: brew
-# sim: --model espresso --environment operating
+# sim: --model espresso --environment operating --scheduler-exceptions=reset
 # ld: -Ttext=0
 # status: 48
 # output:
