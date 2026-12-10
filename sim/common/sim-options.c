@@ -728,7 +728,7 @@ sim_parse_args (SIM_DESC sd, char * const *argv)
 		    {
 		      const char *arg = argv[optind];
 
-		      if (strchr (arg, '=') == NULL)
+		      if (arg == NULL || strchr (arg, '=') == NULL)
 			break;
 
 		      env_set (sd, arg);
