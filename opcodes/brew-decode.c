@@ -1245,7 +1245,7 @@ brew_sim_insn(struct _sim_cpu *scpu, brew_sim_state *sim_state, uint16_t insn_co
               case 0xd: SIM( CLASS(LD); SIM_REGD_T = MAKE_INT(sim_mem_load(scpu, sim_state, 16, true,  FIELD_A, field_e, FIELD_C == 0xf, SIM_REGD.val), SIM_REGD_TYPE)); INST("%s <- %s", REG_D, format_mem_ref("smem16", FIELD_A, field_e, FIELD_C == 0xf, false, str_buffer));
               case 0xe: switch (FIELD_D)
                 {
-                  case 0x1: SIM(CLASS(ATOMIC)); INST("%s", format_mem_ref("inv32", FIELD_A, field_e, FIELD_C == 0xf, false, str_buffer));
+                  case 0x1: SIM(CLASS(ATOMIC)); INST("%s", format_mem_ref("inv", FIELD_A, field_e, FIELD_C == 0xf, false, str_buffer));
                   case 0x2: SIM(CLASS(BRANCH); SIM_PC_T = sim_mem_load(scpu, sim_state, 32, false, FIELD_A, field_e, FIELD_C == 0xf, SIM_PC)); INST("$pc <- %s", format_mem_ref("mem32",  FIELD_A, field_e, FIELD_C == 0xf, false, str_buffer));
                   case 0x3: SIM(CLASS(BRANCH); SIM_TPC_T = sim_mem_load(scpu, sim_state, 32, false, FIELD_A, field_e, FIELD_C == 0xf, SIM_TPC)); INST("$tpc <- %s", format_mem_ref("mem32",  FIELD_A, field_e, FIELD_C == 0xf, false, str_buffer));
                   case 0x4: SIM(CLASS(BRANCH); SIM_PC_T = sim_mem_load(scpu, sim_state, 32, false, FIELD_A, field_e, FIELD_C == 0xf, SIM_PC); if (sim_state->ecause == BREW_EXCEPTION_NONE) { SIM_REG_T(BREW_REG_LINK) = MAKE_INT(SIM_PC + length, BREW_REG_TYPE_INT32); }); INST("call %s", format_mem_ref("mem32",  FIELD_A, field_e, FIELD_C == 0xf, false, str_buffer));

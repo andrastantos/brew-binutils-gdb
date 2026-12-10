@@ -22,6 +22,7 @@
 
 #include "as.h"
 #include "safe-ctype.h"
+#include "subsegs.h"   /* frchain_now */
 #include <stdint.h>
 #include "dis-asm.h" // for fprintf_ftype
 #include "opcode/brew.h"
@@ -248,6 +249,27 @@ DONE:
   return ret_val;
 }
 
+
+// Negates the fixup parse_expression just made, for a tiny offset written
+// after a '-' ($sp - tiny 8, tiny $sp - 8). Tiny offsets are resolved here
+// (BFD_RELOC_BREW_7 has no ELF relocation), so this only has to work for a
+// constant or a difference of symbols, whose sign swaps with its operands.
+static void
+brew_negate_last_fix (void)
+{
+  fixS *fixP = frchain_now->fix_tail;    /* fix_new_exp's list while assembling */
+  symbolS *sym;
+
+  if (fixP->fx_addsy != NULL && fixP->fx_subsy == NULL)
+    {
+      as_bad (_("a tiny offset after '-' must be a constant"));
+      return;
+    }
+  sym = fixP->fx_addsy;
+  fixP->fx_addsy = fixP->fx_subsy;
+  fixP->fx_subsy = sym;
+  fixP->fx_offset = -fixP->fx_offset;
+}
 
 // NOTE:
 //   When get a 'fragment' using frag_more,
@@ -504,11 +526,6 @@ static int action_load_reg_ofs(void *context ATTRIBUTE_UNUSED, const brew_parser
   gas_assert(mem_offset->parser_token == ~T_RBRACKET);
   if (is_tiny)
     {
-      if ((mem_offset-1)->first_lexer_token->sub_type == ST_MINUS)
-        {
-          as_bad(_("Tiny offsets only support '+'. Encode negation after the 'tiny' marker"));
-          return A_ERR;
-        }
       if (mem_token->first_lexer_token->sub_type != ST_MEM_32)
         {
           as_bad(_("Tiny offsets only support 32-bit memory accesses"));
@@ -520,6 +537,9 @@ static int action_load_reg_ofs(void *context ATTRIBUTE_UNUSED, const brew_parser
       as_bad(_("Can't parse expression"));
       return A_ERR;
     }
+  // the sign: [tiny $rA - N] or [$rA - tiny N]
+  if (is_tiny && (mem_offset - (is_tiny_prefix ? 1 : 2))->first_lexer_token->sub_type == ST_MINUS)
+    brew_negate_last_fix ();
   if (is_pc_target || is_call)
     {
       if (mem_token->first_lexer_token->sub_type != ST_MEM_32)
@@ -691,15 +711,14 @@ static int action_store_reg_ofs(void *context ATTRIBUTE_UNUSED, const brew_parse
   gas_assert(base->parser_token == T_REG);
   gas_assert(offs->parser_token == ~T_RBRACKET);
   gas_assert(is_invalidate || (src->parser_token == T_REG));
-  if (is_tiny && (offs-1)->first_lexer_token->sub_type == ST_MINUS)
-    {
-      as_bad(_("Tiny offsets only support '+'. Encode negation after the 'tiny' marker"));
-    }
   if (!parse_expression(is_tiny ? offs->first_lexer_token : (offs-1)->first_lexer_token, offs->last_lexer_token, frag, is_tiny ? 0 : 2, insn_len, false, is_tiny ? BFD_RELOC_BREW_7 : BFD_RELOC_16))
     {
       as_bad(_("Can't parse expression"));
       return A_ERR;
     }
+  // the sign: [tiny $rA - N] or [$rA - tiny N]
+  if (is_tiny && (offs - (is_tiny_prefix ? 1 : 2))->first_lexer_token->sub_type == ST_MINUS)
+    brew_negate_last_fix ();
   if (is_tiny)
     {
       switch (base->first_lexer_token->sub_type)
@@ -2138,8 +2157,9 @@ md_apply_fix(
         {
           as_bad_where (fixP->fx_file, fixP->fx_line, _("tiny offset must be DWORD aligned"));
         }
-      max = 508;
-      min = -512;
+      // 7 bits of a multiple of 4 (isa_detail_stack.rst)
+      max = 252;
+      min = -256;
       buf[0] = (buf[0] & 1) | (((val >> 2) << 1) & 0xfe);
       buf += 2;
       break;
